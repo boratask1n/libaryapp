@@ -1,0 +1,929 @@
+
+Evinizdeki kitap kalabalığını ve koli karmaşasını tamamen bitirecek, hem telefondan hem bilgisayardan anlık kullanabileceğiniz “Ev Kütüphanem” uygulamasının eksiksiz kurulumunu ve tüm kodlarını hazırladım.
+Neler Yapabilecek?
+Hesap Sistemi: E-posta/şifre veya tek tıkla Google hesabınızla giriş yapıp kendi kütüphanenizi yönetirsiniz. (Telefondan eklediğiniz kitap anında bilgisayarda görünür.)
+Konum / Koli Takibi: Her kitaba Koli 1, Salon Üst Raf, Yatak Odası Dolap gibi konumlar verirsiniz. Yeni kitap eklerken mevcut konumlarınız tek tıkla seçilebilir chip olarak çıkar (aynı kolideki 30 kitabı girerken çok hız kazandırır).
+Okuma Durumu: Okunacak, Okunuyor, Okundu durumları arasında kart üzerinden tek tıkla geçiş yaparsınız.
+Anlık Arama & Filtreleme: Kitap adı, yazar veya koli numarasına göre anında arama yapabilir; "Sadece Koli 4'tekileri ve okumadıklarımı göster" şeklinde filtreleyebilirsiniz.
+Teknoloji olarak Vercel ile tam uyumlu Next.js (App Router) + Tailwind CSS ve veritabanı/üyelik için Firebase (Firestore + Auth) kullanacağız.
+1. Adım: Projeyi Oluşturun
+Bilgisayarınızda terminali açın ve şu komutları sırayla çalıştırın:
+Bash
+npx create-next-app@latest ev-kutuphanem --typescript --tailwind --eslint --app --src-dir --import-alias "@/*"
+cd ev-kutuphanem
+npm install firebase lucide-react
+2. Adım: Firebase Kurulumu
+Firebase Console adresine gidin ve Add project diyerek ev-kutuphanem adında yeni bir proje oluşturun.
+Authentication (Kimlik Doğrulama):
+Sol menüden Build > Authentication > Get started yolunu izleyin.
+Sign-in method sekmesinden Email/Password seçeneğini aktif edin.
+İsterseniz aynı yerden Google seçeneğini de aktif edin (çok pratik olur).
+Firestore Database (Veritabanı):
+Sol menüden Build > Firestore Database > Create database deyin.
+Konum olarak size yakın bir Avrupa bölgesi (ör. eur3 (europe-west)) seçin.
+Başlangıç modunu Start in production mode seçin.
+Veritabanı açıldıktan sonra üstteki Rules sekmesine girin ve mevcut kodu silip şu güvenlik kurallarını yapıştırıp Publish butonuna basın (Bu kural sayesinde sadece giriş yapan kişi kendi eklediği kitapları görebilir ve düzenleyebilir):
+JavaScript
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /books/{bookId} {
+      allow read, update, delete: if request.auth != null && request.auth.uid == resource.data.userId;
+      allow create: if request.auth != null && request.auth.uid == request.resource.data.userId;
+    }
+  }
+}
+Web Uygulaması Anahtarlarını Alma:
+Sol üstteki Project Overview yanındaki dişli simgesine tıklayıp Project settings sayfasına girin.
+En altta Your apps bölümünde </> (Web) ikonuna tıklayın, bir isim verip Register app deyin.
+Size verilen firebaseConfig içindeki değerleri kopyalayın.
+.env.local Dosyasını Oluşturun:
+Projenizin ana klasöründe (package.json ile aynı dizinde) .env.local adında bir dosya oluşturun ve Firebase'den aldığınız bilgileri yazın:
+Env
+NEXT_PUBLIC_FIREBASE_API_KEY=buraya_api_key
+NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN=buraya_auth_domain
+NEXT_PUBLIC_FIREBASE_PROJECT_ID=buraya_project_id
+NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET=buraya_storage_bucket
+NEXT_PUBLIC_FIREBASE_MESSAGING_SENDER_ID=buraya_sender_id
+NEXT_PUBLIC_FIREBASE_APP_ID=buraya_app_id
+3. Adım: Uygulama Kodlarını Ekleyin
+src/ klasörünün içini aşağıdaki dosya yapısına göre düzenleyin:
+1) src/types/book.ts (Yeni dosya oluşturun)
+TypeScript
+export type BookStatus = "okunacak" | "okunuyor" | "okundu";
+
+export interface Book {
+  id: string;
+  title: string;
+  author: string;
+  location: string;
+  status: BookStatus;
+  notes?: string;
+  userId: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type BookFormData = {
+  title: string;
+  author: string;
+  location: string;
+  status: BookStatus;
+  notes: string;
+};
+2) src/lib/firebase.ts (Yeni dosya oluşturun)
+TypeScript
+import { initializeApp, getApps, getApp } from "firebase/app";
+import { getAuth, GoogleAuthProvider } from "firebase/auth";
+import { getFirestore } from "firebase/firestore";
+
+const firebaseConfig = {
+  apiKey: process.env.NEXT_PUBLIC_FIREBASE_API_KEY,
+  authDomain: process.env.NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN,
+  projectId: process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID,
+  storageBucket: process.env.NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET,
+  messagingSenderId: process.env.NEXT_PUBLIC_FIREBASE_MESSAGING_SENDER_ID,
+  appId: process.env.NEXT_PUBLIC_FIREBASE_APP_ID,
+};
+
+const app = getApps().length ? getApp() : initializeApp(firebaseConfig);
+
+export const auth = getAuth(app);
+export const db = getFirestore(app);
+export const googleProvider = new GoogleAuthProvider();
+3) src/components/AuthScreen.tsx (Yeni dosya oluşturun)
+Tsx
+"use client";
+
+import { useState } from "react";
+import {
+  signInWithEmailAndPassword,
+  createUserWithEmailAndPassword,
+  signInWithPopup,
+} from "firebase/auth";
+import { auth, googleProvider } from "@/lib/firebase";
+import { BookOpen, Mail, Lock, Loader2 } from "lucide-react";
+
+export default function AuthScreen() {
+  const [isRegister, setIsRegister] = useState(false);
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(false);
+
+  const getTurkishError = (code: string) => {
+    switch (code) {
+      case "auth/invalid-credential":
+      case "auth/wrong-password":
+      case "auth/user-not-found":
+        return "E-posta veya şifre hatalı.";
+      case "auth/email-already-in-use":
+        return "Bu e-posta adresi zaten kayıtlı.";
+      case "auth/weak-password":
+        return "Şifre en az 6 karakter olmalıdır.";
+      case "auth/invalid-email":
+        return "Geçerli bir e-posta adresi girin.";
+      default:
+        return "Bir hata oluştu. Lütfen tekrar deneyin.";
+    }
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError("");
+    setLoading(true);
+    try {
+      if (isRegister) {
+        await createUserWithEmailAndPassword(auth, email, password);
+      } else {
+        await signInWithEmailAndPassword(auth, email, password);
+      }
+    } catch (err: unknown) {
+      const firebaseErr = err as { code?: string };
+      setError(getTurkishError(firebaseErr.code || ""));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleGoogleLogin = async () => {
+    setError("");
+    setLoading(true);
+    try {
+      await signInWithPopup(auth, googleProvider);
+    } catch {
+      setError("Google ile giriş yapılamadı.");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <div className="min-h-screen bg-slate-50 flex items-center justify-center p-4">
+      <div className="w-full max-w-md bg-white rounded-2xl shadow-lg border border-slate-200 p-8">
+        <div className="flex flex-col items-center text-center mb-8">
+          <div className="w-14 h-14 bg-amber-100 text-amber-700 rounded-2xl flex items-center justify-center mb-4">
+            <BookOpen className="w-7 h-7" />
+          </div>
+          <h1 className="text-2xl font-bold text-slate-900">Ev Kütüphanem</h1>
+          <p className="text-sm text-slate-500 mt-1">
+            Kitaplarını, okuma durumunu ve kolilerini tek yerden yönet.
+          </p>
+        </div>
+
+        {error && (
+          <div className="mb-4 p-3 rounded-lg bg-red-50 border border-red-200 text-red-700 text-sm">
+            {error}
+          </div>
+        )}
+
+        <form onSubmit={handleSubmit} className="space-y-4">
+          <div>
+            <label className="block text-sm font-medium text-slate-700 mb-1">
+              E-posta
+            </label>
+            <div className="relative">
+              <Mail className="w-4 h-4 text-slate-400 absolute left-3.5 top-3.5" />
+              <input
+                type="email"
+                required
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="ornek@mail.com"
+                className="w-full pl-10 pr-4 py-2.5 rounded-xl border border-slate-300 text-slate-900 focus:outline-none focus:ring-2 focus:ring-amber-500"
+              />
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-sm font-medium text-slate-700 mb-1">
+              Şifre
+            </label>
+            <div className="relative">
+              <Lock className="w-4 h-4 text-slate-400 absolute left-3.5 top-3.5" />
+              <input
+                type="password"
+                required
+                minLength={6}
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder="••••••••"
+                className="w-full pl-10 pr-4 py-2.5 rounded-xl border border-slate-300 text-slate-900 focus:outline-none focus:ring-2 focus:ring-amber-500"
+              />
+            </div>
+          </div>
+
+          <button
+            type="submit"
+            disabled={loading}
+            className="w-full py-2.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-medium transition flex items-center justify-center gap-2 disabled:opacity-60 cursor-pointer"
+          >
+            {loading && <Loader2 className="w-4 h-4 animate-spin" />}
+            {isRegister ? "Hesap Oluştur" : "Giriş Yap"}
+          </button>
+        </form>
+
+        <div className="my-6 flex items-center gap-3">
+          <div className="h-px bg-slate-200 flex-1" />
+          <span className="text-xs text-slate-400">veya</span>
+          <div className="h-px bg-slate-200 flex-1" />
+        </div>
+
+        <button
+          type="button"
+          onClick={handleGoogleLogin}
+          disabled={loading}
+          className="w-full py-2.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 font-medium transition flex items-center justify-center gap-2 cursor-pointer"
+        >
+          Google ile Devam Et
+        </button>
+
+        <p className="text-center text-sm text-slate-600 mt-6">
+          {isRegister ? "Zaten hesabın var mı?" : "Hesabın yok mu?"}{" "}
+          <button
+            type="button"
+            onClick={() => {
+              setIsRegister(!isRegister);
+              setError("");
+            }}
+            className="text-amber-700 font-semibold hover:underline cursor-pointer"
+          >
+            {isRegister ? "Giriş Yap" : "Kayıt Ol"}
+          </button>
+        </p>
+      </div>
+    </div>
+  );
+}
+4) src/components/BookModal.tsx (Yeni dosya oluşturun)
+Tsx
+"use client";
+
+import { useState, useEffect } from "react";
+import { Book, BookFormData, BookStatus } from "@/types/book";
+import { X, Loader2 } from "lucide-react";
+
+interface BookModalProps {
+  isOpen: boolean;
+  onClose: () => void;
+  onSave: (data: BookFormData, keepOpen?: boolean) => Promise<void>;
+  editingBook: Book | null;
+  existingLocations: string[];
+}
+
+export default function BookModal({
+  isOpen,
+  onClose,
+  onSave,
+  editingBook,
+  existingLocations,
+}: BookModalProps) {
+  const [title, setTitle] = useState("");
+  const [author, setAuthor] = useState("");
+  const [location, setLocation] = useState("");
+  const [status, setStatus] = useState<BookStatus>("okunacak");
+  const [notes, setNotes] = useState("");
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    if (editingBook) {
+      setTitle(editingBook.title);
+      setAuthor(editingBook.author);
+      setLocation(editingBook.location);
+      setStatus(editingBook.status);
+      setNotes(editingBook.notes || "");
+    } else {
+      setTitle("");
+      setAuthor("");
+      setLocation("");
+      setStatus("okunacak");
+      setNotes("");
+    }
+  }, [editingBook, isOpen]);
+
+  if (!isOpen) return null;
+
+  const handleSubmit = async (e: React.FormEvent, keepOpen = false) => {
+    e.preventDefault();
+    if (!title.trim() || !author.trim() || !location.trim()) return;
+
+    setSaving(true);
+    try {
+      await onSave(
+        {
+          title: title.trim(),
+          author: author.trim(),
+          location: location.trim(),
+          status,
+          notes: notes.trim(),
+        },
+        keepOpen
+      );
+
+      if (keepOpen) {
+        // Aynı kolideki diğer kitapları seri girmek için konumu koruyoruz
+        setTitle("");
+        setAuthor("");
+        setNotes("");
+      }
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
+      <div className="bg-white w-full max-w-lg rounded-2xl shadow-xl border border-slate-200 overflow-hidden">
+        <div className="flex items-center justify-between px-6 py-4 border-b border-slate-100">
+          <h2 className="text-lg font-bold text-slate-900">
+            {editingBook ? "Kitabı Düzenle" : "Yeni Kitap Ekle"}
+          </h2>
+          <button
+            onClick={onClose}
+            className="p-1.5 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-100 cursor-pointer"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        <form onSubmit={(e) => handleSubmit(e, false)} className="p-6 space-y-4">
+          <div>
+            <label className="block text-sm font-medium text-slate-700 mb-1">
+              Kitap Adı *
+            </label>
+            <input
+              type="text"
+              required
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+              placeholder="Örn: Suç ve Ceza"
+              className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-slate-900 focus:outline-none focus:ring-2 focus:ring-amber-500"
+            />
+          </div>
+
+          <div>
+            <label className="block text-sm font-medium text-slate-700 mb-1">
+              Yazar *
+            </label>
+            <input
+              type="text"
+              required
+              value={author}
+              onChange={(e) => setAuthor(e.target.value)}
+              placeholder="Örn: Fyodor Dostoyevski"
+              className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-slate-900 focus:outline-none focus:ring-2 focus:ring-amber-500"
+            />
+          </div>
+
+          <div>
+            <label className="block text-sm font-medium text-slate-700 mb-1">
+              Evdeki Konumu / Koli *
+            </label>
+            <input
+              type="text"
+              required
+              value={location}
+              onChange={(e) => setLocation(e.target.value)}
+              placeholder="Örn: Koli 3, Salon Üst Raf..."
+              className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-slate-900 focus:outline-none focus:ring-2 focus:ring-amber-500"
+            />
+            {existingLocations.length > 0 && (
+              <div className="mt-2 flex flex-wrap gap-1.5">
+                {existingLocations.slice(0, 8).map((loc) => (
+                  <button
+                    key={loc}
+                    type="button"
+                    onClick={() => setLocation(loc)}
+                    className={`text-xs px-2.5 py-1 rounded-full border transition cursor-pointer ${
+                      location === loc
+                        ? "bg-amber-100 border-amber-400 text-amber-800 font-medium"
+                        : "bg-slate-50 border-slate-200 text-slate-600 hover:bg-slate-100"
+                    }`}
+                  >
+                    {loc}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div>
+            <label className="block text-sm font-medium text-slate-700 mb-1">
+              Okuma Durumu
+            </label>
+            <div className="grid grid-cols-3 gap-2">
+              {(
+                [
+                  { value: "okunacak", label: "Okunacak" },
+                  { value: "okunuyor", label: "Okunuyor" },
+                  { value: "okundu", label: "Okundu" },
+                ] as const
+              ).map((item) => (
+                <button
+                  key={item.value}
+                  type="button"
+                  onClick={() => setStatus(item.value)}
+                  className={`py-2 rounded-xl text-sm font-medium border transition cursor-pointer ${
+                    status === item.value
+                      ? "bg-amber-600 text-white border-amber-600"
+                      : "bg-white text-slate-700 border-slate-300 hover:bg-slate-50"
+                  }`}
+                >
+                  {item.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-sm font-medium text-slate-700 mb-1">
+              Not (İsteğe bağlı)
+            </label>
+            <textarea
+              rows={2}
+              value={notes}
+              onChange={(e) => setNotes(e.target.value)}
+              placeholder="Örn: İş Bankası Yayınları, 140. sayfadayım..."
+              className="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-slate-900 focus:outline-none focus:ring-2 focus:ring-amber-500 resize-none"
+            />
+          </div>
+
+          <div className="pt-2 flex flex-wrap items-center justify-end gap-2">
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-4 py-2.5 rounded-xl text-sm font-medium text-slate-600 hover:bg-slate-100 cursor-pointer"
+            >
+              İptal
+            </button>
+
+            {!editingBook && (
+              <button
+                type="button"
+                disabled={saving}
+                onClick={(e) => handleSubmit(e, true)}
+                className="px-4 py-2.5 rounded-xl text-sm font-medium border border-amber-600 text-amber-700 hover:bg-amber-50 disabled:opacity-60 cursor-pointer"
+              >
+                Kaydet & Yeni Ekle
+              </button>
+            )}
+
+            <button
+              type="submit"
+              disabled={saving}
+              className="px-5 py-2.5 rounded-xl text-sm font-medium bg-amber-600 hover:bg-amber-700 text-white flex items-center gap-2 disabled:opacity-60 cursor-pointer"
+            >
+              {saving && <Loader2 className="w-4 h-4 animate-spin" />}
+              {editingBook ? "Güncelle" : "Kaydet"}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}
+5) src/components/LibraryDashboard.tsx (Yeni dosya oluşturun)
+Tsx
+"use client";
+
+import { useEffect, useMemo, useState } from "react";
+import { User, signOut } from "firebase/auth";
+import {
+  collection,
+  query,
+  where,
+  onSnapshot,
+  addDoc,
+  updateDoc,
+  deleteDoc,
+  doc,
+} from "firebase/firestore";
+import { auth, db } from "@/lib/firebase";
+import { Book, BookFormData, BookStatus } from "@/types/book";
+import BookModal from "./BookModal";
+import {
+  BookOpen,
+  Plus,
+  Search,
+  Package,
+  LogOut,
+  Pencil,
+  Trash2,
+  CheckCircle2,
+  Clock,
+  Bookmark,
+} from "lucide-react";
+
+interface LibraryDashboardProps {
+  user: User;
+}
+
+const STATUS_META: Record<
+  BookStatus,
+  { label: string; next: BookStatus; badgeClass: string; icon: React.ReactNode }
+> = {
+  okunacak: {
+    label: "Okunacak",
+    next: "okunuyor",
+    badgeClass: "bg-slate-100 text-slate-700 border-slate-200",
+    icon: <Bookmark className="w-3.5 h-3.5" />,
+  },
+  okunuyor: {
+    label: "Okunuyor",
+    next: "okundu",
+    badgeClass: "bg-blue-50 text-blue-700 border-blue-200",
+    icon: <Clock className="w-3.5 h-3.5" />,
+  },
+  okundu: {
+    label: "Okundu",
+    next: "okunacak",
+    badgeClass: "bg-emerald-50 text-emerald-700 border-emerald-200",
+    icon: <CheckCircle2 className="w-3.5 h-3.5" />,
+  },
+};
+
+export default function LibraryDashboard({ user }: LibraryDashboardProps) {
+  const [books, setBooks] = useState<Book[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [searchTerm, setSearchTerm] = useState("");
+  const [statusFilter, setStatusFilter] = useState<"tumu" | BookStatus>("tumu");
+  const [locationFilter, setLocationFilter] = useState<string>("tumu");
+  const [isModalOpen, setIsModalOpen] = useState(false);
+  const [editingBook, setEditingBook] = useState<Book | null>(null);
+
+  useEffect(() => {
+    const q = query(
+      collection(db, "books"),
+      where("userId", "==", user.uid)
+    );
+
+    const unsubscribe = onSnapshot(q, (snapshot) => {
+      const list: Book[] = snapshot.docs.map((d) => ({
+        id: d.id,
+        ...(d.data() as Omit<Book, "id">),
+      }));
+      list.sort((a, b) => b.createdAt - a.createdAt);
+      setBooks(list);
+      setLoading(false);
+    });
+
+    return () => unsubscribe();
+  }, [user.uid]);
+
+  const uniqueLocations = useMemo(() => {
+    const set = new Set(books.map((b) => b.location).filter(Boolean));
+    return Array.from(set).sort((a, b) => a.localeCompare(b, "tr"));
+  }, [books]);
+
+  const stats = useMemo(() => {
+    return {
+      total: books.length,
+      okundu: books.filter((b) => b.status === "okundu").length,
+      okunuyor: books.filter((b) => b.status === "okunuyor").length,
+      okunacak: books.filter((b) => b.status === "okunacak").length,
+    };
+  }, [books]);
+
+  const filteredBooks = useMemo(() => {
+    const term = searchTerm.toLocaleLowerCase("tr").trim();
+    return books.filter((book) => {
+      const matchesStatus =
+        statusFilter === "tumu" || book.status === statusFilter;
+      const matchesLocation =
+        locationFilter === "tumu" || book.location === locationFilter;
+      const matchesSearch =
+        !term ||
+        book.title.toLocaleLowerCase("tr").includes(term) ||
+        book.author.toLocaleLowerCase("tr").includes(term) ||
+        book.location.toLocaleLowerCase("tr").includes(term) ||
+        (book.notes || "").toLocaleLowerCase("tr").includes(term);
+
+      return matchesStatus && matchesLocation && matchesSearch;
+    });
+  }, [books, searchTerm, statusFilter, locationFilter]);
+
+  const handleSaveBook = async (data: BookFormData, keepOpen = false) => {
+    const now = Date.now();
+    if (editingBook) {
+      await updateDoc(doc(db, "books", editingBook.id), {
+        ...data,
+        updatedAt: now,
+      });
+    } else {
+      await addDoc(collection(db, "books"), {
+        ...data,
+        userId: user.uid,
+        createdAt: now,
+        updatedAt: now,
+      });
+    }
+
+    if (!keepOpen) {
+      setIsModalOpen(false);
+      setEditingBook(null);
+    }
+  };
+
+  const handleQuickStatusChange = async (book: Book) => {
+    const nextStatus = STATUS_META[book.status].next;
+    await updateDoc(doc(db, "books", book.id), {
+      status: nextStatus,
+      updatedAt: Date.now(),
+    });
+  };
+
+  const handleDelete = async (book: Book) => {
+    if (!confirm(`"${book.title}" kitabını silmek istediğine emin misin?`)) {
+      return;
+    }
+    await deleteDoc(doc(db, "books", book.id));
+  };
+
+  return (
+    <div className="min-h-screen bg-slate-50 text-slate-900">
+      {/* Üst Menü */}
+      <header className="bg-white border-b border-slate-200 sticky top-0 z-30">
+        <div className="max-w-5xl mx-auto px-4 py-3.5 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <div className="w-10 h-10 bg-amber-100 text-amber-700 rounded-xl flex items-center justify-center">
+              <BookOpen className="w-5 h-5" />
+            </div>
+            <div>
+              <h1 className="font-bold text-lg leading-tight">Ev Kütüphanem</h1>
+              <p className="text-xs text-slate-500 truncate max-w-[180px] sm:max-w-xs">
+                {user.email}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button
+              onClick={() => {
+                setEditingBook(null);
+                setIsModalOpen(true);
+              }}
+              className="px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-sm font-medium flex items-center gap-1.5 transition cursor-pointer"
+            >
+              <Plus className="w-4 h-4" />
+              <span>Kitap Ekle</span>
+            </button>
+
+            <button
+              onClick={() => signOut(auth)}
+              title="Çıkış Yap"
+              className="p-2 rounded-xl border border-slate-200 text-slate-600 hover:bg-slate-100 transition cursor-pointer"
+            >
+              <LogOut className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <main className="max-w-5xl mx-auto px-4 py-6 space-y-6">
+        {/* İstatistik Kartları */}
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+          <div className="bg-white p-4 rounded-2xl border border-slate-200">
+            <p className="text-xs text-slate-500 font-medium">Toplam Kitap</p>
+            <p className="text-2xl font-bold mt-1">{stats.total}</p>
+          </div>
+          <div className="bg-white p-4 rounded-2xl border border-slate-200">
+            <p className="text-xs text-emerald-600 font-medium">Okundu</p>
+            <p className="text-2xl font-bold mt-1 text-emerald-700">
+              {stats.okundu}
+            </p>
+          </div>
+          <div className="bg-white p-4 rounded-2xl border border-slate-200">
+            <p className="text-xs text-blue-600 font-medium">Okunuyor</p>
+            <p className="text-2xl font-bold mt-1 text-blue-700">
+              {stats.okunuyor}
+            </p>
+          </div>
+          <div className="bg-white p-4 rounded-2xl border border-slate-200">
+            <p className="text-xs text-slate-500 font-medium">Okunacak</p>
+            <p className="text-2xl font-bold mt-1">{stats.okunacak}</p>
+          </div>
+        </div>
+
+        {/* Arama ve Filtreleme */}
+        <div className="bg-white p-4 rounded-2xl border border-slate-200 space-y-3">
+          <div className="flex flex-col sm:flex-row gap-3">
+            <div className="relative flex-1">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-3.5" />
+              <input
+                type="text"
+                value={searchTerm}
+                onChange={(e) => setSearchTerm(e.target.value)}
+                placeholder="Kitap adı, yazar veya koli ara..."
+                className="w-full pl-10 pr-4 py-2.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-amber-500"
+              />
+            </div>
+
+            <select
+              value={locationFilter}
+              onChange={(e) => setLocationFilter(e.target.value)}
+              className="px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-amber-500"
+            >
+              <option value="tumu">Tüm Konumlar / Koliler</option>
+              {uniqueLocations.map((loc) => (
+                <option key={loc} value={loc}>
+                  📦 {loc}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="flex flex-wrap gap-2">
+            {(
+              [
+                { key: "tumu", label: "Tümü" },
+                { key: "okunacak", label: "Okunacak" },
+                { key: "okunuyor", label: "Okunuyor" },
+                { key: "okundu", label: "Okundu" },
+              ] as const
+            ).map((tab) => (
+              <button
+                key={tab.key}
+                onClick={() => setStatusFilter(tab.key)}
+                className={`px-3.5 py-1.5 rounded-full text-xs font-medium transition cursor-pointer ${
+                  statusFilter === tab.key
+                    ? "bg-slate-900 text-white"
+                    : "bg-slate-100 text-slate-600 hover:bg-slate-200"
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* Kitap Listesi */}
+        {loading ? (
+          <div className="text-center py-16 text-slate-500 text-sm">
+            Kütüphanen yükleniyor...
+          </div>
+        ) : filteredBooks.length === 0 ? (
+          <div className="bg-white rounded-2xl border border-slate-200 p-12 text-center">
+            <BookOpen className="w-10 h-10 text-slate-300 mx-auto mb-3" />
+            <p className="font-semibold text-slate-700">
+              {books.length === 0
+                ? "Henüz hiç kitap eklemedin"
+                : "Aramana uygun kitap bulunamadı"}
+            </p>
+            <p className="text-sm text-slate-500 mt-1">
+              {books.length === 0
+                ? 'Sağ üstteki "Kitap Ekle" butonuna basarak ilk kitabını ve kolisini kaydet.'
+                : "Arama kelimesini veya filtreleri değiştirmeyi dene."}
+            </p>
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            {filteredBooks.map((book) => {
+              const meta = STATUS_META[book.status];
+              return (
+                <div
+                  key={book.id}
+                  className="bg-white rounded-2xl border border-slate-200 p-4 flex flex-col justify-between gap-3 hover:border-amber-300 transition"
+                >
+                  <div>
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <h3 className="font-bold text-slate-900 leading-snug">
+                          {book.title}
+                        </h3>
+                        <p className="text-sm text-slate-600 mt-0.5">
+                          {book.author}
+                        </p>
+                      </div>
+
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          onClick={() => {
+                            setEditingBook(book);
+                            setIsModalOpen(true);
+                          }}
+                          title="Düzenle"
+                          className="p-1.5 rounded-lg text-slate-400 hover:text-amber-700 hover:bg-amber-50 cursor-pointer"
+                        >
+                          <Pencil className="w-4 h-4" />
+                        </button>
+                        <button
+                          onClick={() => handleDelete(book)}
+                          title="Sil"
+                          className="p-1.5 rounded-lg text-slate-400 hover:text-red-600 hover:bg-red-50 cursor-pointer"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
+                    </div>
+
+                    {book.notes && (
+                      <p className="text-xs text-slate-500 mt-2 bg-slate-50 p-2 rounded-lg border border-slate-100">
+                        {book.notes}
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-100">
+                    <span className="inline-flex items-center gap-1.5 text-xs font-medium px-2.5 py-1 rounded-lg bg-amber-50 text-amber-800 border border-amber-200">
+                      <Package className="w-3.5 h-3.5" />
+                      {book.location}
+                    </span>
+
+                    <button
+                      onClick={() => handleQuickStatusChange(book)}
+                      title="Durumu değiştirmek için tıkla"
+                      className={`inline-flex items-center gap-1.5 text-xs font-medium px-2.5 py-1 rounded-lg border transition hover:opacity-80 cursor-pointer ${meta.badgeClass}`}
+                    >
+                      {meta.icon}
+                      {meta.label}
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </main>
+
+      <BookModal
+        isOpen={isModalOpen}
+        onClose={() => {
+          setIsModalOpen(false);
+          setEditingBook(null);
+        }}
+        onSave={handleSaveBook}
+        editingBook={editingBook}
+        existingLocations={uniqueLocations}
+      />
+    </div>
+  );
+}
+6) src/app/page.tsx (Mevcut dosyayı bununla değiştirin)
+Tsx
+"use client";
+
+import { useEffect, useState } from "react";
+import { onAuthStateChanged, User } from "firebase/auth";
+import { auth } from "@/lib/firebase";
+import AuthScreen from "@/components/AuthScreen";
+import LibraryDashboard from "@/components/LibraryDashboard";
+import { Loader2 } from "lucide-react";
+
+export default function HomePage() {
+  const [user, setUser] = useState<User | null>(null);
+  const [checkingAuth, setCheckingAuth] = useState(true);
+
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
+      setUser(currentUser);
+      setCheckingAuth(false);
+    });
+
+    return () => unsubscribe();
+  }, []);
+
+  if (checkingAuth) {
+    return (
+      <div className="min-h-screen bg-slate-50 flex items-center justify-center">
+        <Loader2 className="w-8 h-8 animate-spin text-amber-600" />
+      </div>
+    );
+  }
+
+  if (!user) {
+    return <AuthScreen />;
+  }
+
+  return <LibraryDashboard user={user} />;
+}
+7) src/app/layout.tsx (Başlığı Türkçeleştirin)
+src/app/layout.tsx içinde metadata kısmını ve <html lang="tr"> etiketini şu şekilde güncelleyebilirsiniz:
+Tsx
+export const metadata: Metadata = {
+  title: "Ev Kütüphanem | Kitap & Koli Takip",
+  description: "Evdeki kitapların okunma durumunu ve koli konumlarını takip edin.",
+};
+4. Adım: Yerelde Test ve Vercel'e Yayınlama (Deploy)
+Yerelde test edin:
+Bash
+npm run dev
+Tarayıcıda http://localhost:3000 adresini açıp kayıt olun, birkaç kitap ve koli ekleyerek test edin.
+GitHub'a yükleyin:
+Projeyi GitHub'a pushlayın (.gitignore dosyası .env.local dosyasını otomatik olarak gizler, şifreleriniz GitHub'a gitmez).
+Vercel'e yükleyin:
+Vercel hesabınıza girip Add New > Project diyerek GitHub deponuzu seçin.
+Environment Variables bölümünü açıp .env.local içindeki 6 adet NEXT_PUBLIC_FIREBASE_... değişkenini tek tek ekleyin.
+Deploy butonuna basın.
+Çok Önemli Son Dokunuş (Google Girişi için):
+Vercel size https://ev-kutuphanem-xxx.vercel.app gibi bir adres verecek.
+Firebase Console > Authentication > Settings > Authorized domains kısmına girip Add domain diyerek Vercel adresinizi ekleyin. Bunu eklemezseniz canlı sitede Google ile giriş hata verir.
+İleride bunu geliştirmek istediğinizde kolayca ekleyebileceğimiz harika özellikler de var:
+Telefon kamerasıyla kitap barkodu (ISBN) okutup adını ve yazarını otomatik doldurma,
+Aynı evdeki başka hesaplarla (ör. eşiniz veya aile üyeleriyle) ortak ev kütüphanesi paylaşımı,
+Kolilerin üzerine yapıştırmalık QR kod üretimi.
+Kurulum sırasında takıldığınız bir yer olursa ekran görüntüsü veya hata mesajını paylaşmanız yeterli!
+Citations
+
+https://github.com/MalarUla/books-reading-journal
+https://github.com/tugiart35/bbktarot
+https://github.com/AnandSuresh02/Todo-app

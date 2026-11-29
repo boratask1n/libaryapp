@@ -1,0 +1,139 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Reusable primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    // Validation blueprints synchronized verbatim with firebase-blueprint.json
+    function isValidBook(data) {
+      return data.keys().hasAll([
+        'title',
+        'author',
+        'location',
+        'status',
+        'notes',
+        'userId',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'title',
+        'author',
+        'location',
+        'status',
+        'notes',
+        'userId',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
+      && data.author is string && data.author.size() >= 1 && data.author.size() <= 150
+      && data.location is string && data.location.size() >= 1 && data.location.size() <= 100
+      && data.status is string && data.status in ['okunacak', 'okunuyor', 'okundu']
+      && data.notes is string && data.notes.size() <= 500
+      && data.userId is string && isValidId(data.userId) && data.userId == request.auth.uid
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidLocation(data) {
+      return data.keys().hasAll([
+        'name',
+        'userId',
+        'createdAt'
+      ])
+      && data.keys().hasOnly([
+        'name',
+        'userId',
+        'createdAt'
+      ])
+      && data.name is string && data.name.size() >= 1 && data.name.size() <= 100
+      && data.userId is string && isValidId(data.userId) && data.userId == request.auth.uid
+      && data.createdAt is timestamp;
+    }
+
+    match /books/{bookId} {
+      allow get: if isSignedIn()
+        && isValidId(bookId)
+        && existing().userId == request.auth.uid;
+
+      allow list: if isSignedIn()
+        && existing().userId == request.auth.uid;
+
+      allow create: if isVerifiedUser()
+        && isValidId(bookId)
+        && isValidBook(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(bookId)
+        && isValidBook(incoming())
+        && existing().userId == request.auth.uid
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action: Quick status change
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          ||
+          // Action: Edit book details
+          incoming().diff(existing()).affectedKeys().hasOnly(['title', 'author', 'location', 'status', 'notes', 'updatedAt'])
+        );
+
+      allow delete: if isVerifiedUser()
+        && isValidId(bookId)
+        && existing().userId == request.auth.uid;
+    }
+
+    match /locations/{locationId} {
+      allow get: if isSignedIn()
+        && isValidId(locationId)
+        && existing().userId == request.auth.uid;
+
+      allow list: if isSignedIn()
+        && existing().userId == request.auth.uid;
+
+      allow create: if isVerifiedUser()
+        && isValidId(locationId)
+        && isValidLocation(incoming())
+        && incoming().createdAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(locationId)
+        && isValidLocation(incoming())
+        && existing().userId == request.auth.uid
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name']);
+
+      allow delete: if isVerifiedUser()
+        && isValidId(locationId)
+        && existing().userId == request.auth.uid;
+    }
+  }
+}

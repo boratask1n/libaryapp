@@ -1,0 +1,111 @@
+{
+  "entities": {
+    "Book": {
+      "title": "Book",
+      "description": "A personal home library book record including its physical box or shelf location and reading status.",
+      "type": "object",
+      "properties": {
+        "title": {
+          "type": "string",
+          "description": "Title of the book.",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "author": {
+          "type": "string",
+          "description": "Author of the book.",
+          "minLength": 1,
+          "maxLength": 150
+        },
+        "location": {
+          "type": "string",
+          "description": "Physical box, shelf, or room location inside the home.",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "status": {
+          "type": "string",
+          "description": "Reading status of the book.",
+          "enum": ["okunacak", "okunuyor", "okundu"]
+        },
+        "notes": {
+          "type": "string",
+          "description": "Optional notes such as publisher, current page, or condition.",
+          "minLength": 0,
+          "maxLength": 500
+        },
+        "userId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owning user.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the book record was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the book record was last updated."
+        }
+      },
+      "required": [
+        "title",
+        "author",
+        "location",
+        "status",
+        "notes",
+        "userId",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Location": {
+      "title": "Location",
+      "description": "A named physical storage location (box or shelf) created by the user in their home library.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Display name of the box or shelf.",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "userId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owning user.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the location was created."
+        }
+      },
+      "required": [
+        "name",
+        "userId",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/books/{bookId}": {
+      "schema": {
+        "$ref": "#/entities/Book"
+      },
+      "description": "Private collection of books owned by authenticated users, strictly isolated by userId."
+    },
+    "/locations/{locationId}": {
+      "schema": {
+        "$ref": "#/entities/Location"
+      },
+      "description": "Private collection of boxes and shelves defined by authenticated users, strictly isolated by userId."
+    }
+  }
+}

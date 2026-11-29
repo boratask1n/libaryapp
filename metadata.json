@@ -1,0 +1,6 @@
+{
+  "name": "Ev Kütüphanem",
+  "description": "Evdeki kitaplarınızı, okuma durumlarınızı ve koli konumlarınızı tek bir yerden düzenli şekilde takip edin.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
