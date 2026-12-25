@@ -1,25 +1,30 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import { User, signOut } from 'firebase/auth';
 import {
   collection,
-  query,
-  where,
   onSnapshot,
   addDoc,
+  setDoc,
   updateDoc,
   deleteDoc,
   doc,
   serverTimestamp,
+  writeBatch,
 } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType } from '../lib/firebase';
+import { isAdminUser } from '../lib/roles';
 import {
   Book,
+  BookCategory,
   BookFormData,
   BookStatus,
+  BookLanguage,
   SortOption,
   StorageLocation,
   getBookTimestampMs,
+  sanitizeLanguageName,
   sanitizeLocationName,
+  validateLocationName,
 } from '../types/book';
 import {
   BookLookupResult,
@@ -27,10 +32,12 @@ import {
   lookupBookByIsbn,
   normalizeIsbn,
 } from '../lib/bookLookup';
+import { lookupBookWithAi } from '../lib/aiBookLookup';
+import BookCover from './BookCover';
 import BookModal from './BookModal';
 import ConfirmDeleteModal from './ConfirmDeleteModal';
 import LocationsView from './LocationsView';
-import BarcodeScanner from './BarcodeScanner';
+import LanguagesView from './LanguagesView';
 import {
   BookOpen,
   Plus,
@@ -47,16 +54,65 @@ import {
   Loader2,
 } from 'lucide-react';
 
-interface LibraryDashboardProps {
-  user: User;
+const BarcodeScanner = lazy(() => import('./BarcodeScanner'));
+
+async function compressBookCover(file: File): Promise<string> {
+  const imageUrl = URL.createObjectURL(file);
+  try {
+    const image = new Image();
+    await new Promise<void>((resolve, reject) => {
+      image.onload = () => resolve();
+      image.onerror = () => reject(new Error('Fotoğraf açılamadı. Başka bir görsel deneyin.'));
+      image.src = imageUrl;
+    });
+
+    for (const maxDimension of [1400, 1200, 1000, 800]) {
+      const scale = Math.min(1, maxDimension / Math.max(image.naturalWidth, image.naturalHeight));
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
+      canvas.height = Math.max(1, Math.round(image.naturalHeight * scale));
+
+      const context = canvas.getContext('2d');
+      if (!context) throw new Error('Fotoğraf işlenemedi. Başka bir görsel deneyin.');
+      context.drawImage(image, 0, 0, canvas.width, canvas.height);
+
+      for (const quality of [0.78, 0.64, 0.5]) {
+        const blob = await new Promise<Blob | null>((resolve) =>
+          canvas.toBlob(resolve, 'image/jpeg', quality)
+        );
+        if (!blob) throw new Error('Fotoğraf JPEG biçimine dönüştürülemedi.');
+        if (blob.size <= 580 * 1024) {
+          return await new Promise<string>((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () =>
+              typeof reader.result === 'string'
+                ? resolve(reader.result)
+                : reject(new Error('Fotoğraf okunamadı.'));
+            reader.onerror = () => reject(new Error('Fotoğraf okunamadı.'));
+            reader.readAsDataURL(blob);
+          });
+        }
+      }
+    }
+
+    throw new Error('Fotoğraf ücretsiz Firestore sınırına sığacak kadar küçültülemedi.');
+  } finally {
+    URL.revokeObjectURL(imageUrl);
+  }
 }
 
-type ActiveTab = 'kitaplar' | 'konumlar';
+interface LibraryDashboardProps {
+  user: User;
+  mode: 'user' | 'admin';
+}
+
+type ActiveTab = 'kitaplar' | 'konumlar' | 'diller';
 
 interface ScannedSearchBanner {
   isbn: string;
   foundOnline: BookLookupResult | null;
   matchedInLibrary: boolean;
+  lookupError?: string;
 }
 
 const STATUS_META: Record<
@@ -91,15 +147,23 @@ const STATUS_META: Record<
     icon: <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />,
   },
 };
+const BOOK_STATUS_VALUES: BookStatus[] = ['okunacak', 'okunuyor', 'okundu'];
 
-export default function LibraryDashboard({ user }: LibraryDashboardProps) {
-  const [books, setBooks] = useState<Book[]>([]);
+export default function LibraryDashboard({ user, mode }: LibraryDashboardProps) {
+  const [catalogBooks, setCatalogBooks] = useState<Book[]>([]);
+  const [readingStatuses, setReadingStatuses] = useState<Record<string, BookStatus>>({});
   const [savedLocations, setSavedLocations] = useState<StorageLocation[]>([]);
+  const [languages, setLanguages] = useState<BookLanguage[]>([]);
+  const [categories, setCategories] = useState<BookCategory[]>([]);
+  const [languagesLoadError, setLanguagesLoadError] = useState('');
   const [loading, setLoading] = useState(true);
   const [activeTab, setActiveTab] = useState<ActiveTab>('kitaplar');
+  const isAdminMode = mode === 'admin' && isAdminUser(user);
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState<'tumu' | BookStatus>('tumu');
   const [locationFilter, setLocationFilter] = useState<string>('tumu');
+  const [languageFilter, setLanguageFilter] = useState<string>('tumu');
+  const [categoryFilter, setCategoryFilter] = useState<string>('tumu');
   const [sortBy, setSortBy] = useState<SortOption>('newest');
 
   // Selected box/shelf in the "Koliler & Raflar" tab
@@ -132,10 +196,9 @@ export default function LibraryDashboard({ user }: LibraryDashboardProps) {
 
   useEffect(() => {
     const booksPath = 'books';
-    const q = query(collection(db, booksPath), where('userId', '==', user.uid));
 
     const unsubscribe = onSnapshot(
-      q,
+      collection(db, booksPath),
       (snapshot) => {
         const list: Book[] = snapshot.docs.map((d) => {
           const data = d.data();
@@ -144,14 +207,17 @@ export default function LibraryDashboard({ user }: LibraryDashboardProps) {
             title: String(data.title || ''),
             author: String(data.author || ''),
             location: String(data.location || ''),
-            status: (data.status as BookStatus) || 'okunacak',
+            language: String(data.language || ''),
+            category: typeof data.category === 'string' ? data.category : '',
+            status: 'okunacak',
             notes: typeof data.notes === 'string' ? data.notes : '',
+            hasCoverPhoto: data.hasCoverPhoto === true,
             userId: String(data.userId || ''),
             createdAt: data.createdAt ?? null,
             updatedAt: data.updatedAt ?? null,
           };
         });
-        setBooks(list);
+        setCatalogBooks(list);
         setLoading(false);
       },
       (error) => {
@@ -161,14 +227,13 @@ export default function LibraryDashboard({ user }: LibraryDashboardProps) {
     );
 
     return () => unsubscribe();
-  }, [user.uid]);
+  }, []);
 
   useEffect(() => {
     const locationsPath = 'locations';
-    const q = query(collection(db, locationsPath), where('userId', '==', user.uid));
 
     const unsubscribe = onSnapshot(
-      q,
+      collection(db, locationsPath),
       (snapshot) => {
         const list: StorageLocation[] = snapshot.docs.map((d) => {
           const data = d.data();
@@ -183,6 +248,83 @@ export default function LibraryDashboard({ user }: LibraryDashboardProps) {
       },
       (error) => {
         handleFirestoreError(error, OperationType.LIST, locationsPath);
+      }
+    );
+
+    return () => unsubscribe();
+  }, [user.uid]);
+
+  useEffect(() => {
+    const languagesPath = 'languages';
+    const unsubscribe = onSnapshot(
+      collection(db, languagesPath),
+      (snapshot) => {
+        setLanguages(
+          snapshot.docs.map((d) => ({
+            id: d.id,
+            name: String(d.data().name || ''),
+            userId: String(d.data().userId || ''),
+            createdAt: d.data().createdAt ?? null,
+          }))
+        );
+        setLanguagesLoadError('');
+      },
+      (error) => {
+        setLanguagesLoadError('Dil listesi yüklenemedi. Firebase Rules bölümünde languages için okuma iznini kontrol edin.');
+        handleFirestoreError(error, OperationType.LIST, languagesPath);
+      }
+    );
+
+    return () => unsubscribe();
+  }, []);
+
+  useEffect(() => {
+    const categoriesPath = 'categories';
+    const unsubscribe = onSnapshot(
+      collection(db, categoriesPath),
+      (snapshot) => {
+        setCategories(
+          snapshot.docs.map((d) => ({
+            id: d.id,
+            name: String(d.data().name || ''),
+            userId: String(d.data().userId || ''),
+            createdAt: d.data().createdAt ?? null,
+          }))
+        );
+      },
+      (error) => {
+        handleFirestoreError(error, OperationType.LIST, categoriesPath);
+      }
+    );
+
+    return () => unsubscribe();
+  }, []);
+
+  const books = useMemo(
+    () =>
+      catalogBooks.map((book) => ({
+        ...book,
+        status: readingStatuses[book.id] || 'okunacak',
+      })),
+    [catalogBooks, readingStatuses]
+  );
+
+  useEffect(() => {
+    const readingPath = `profiles/${user.uid}/reading`;
+    const unsubscribe = onSnapshot(
+      collection(db, 'profiles', user.uid, 'reading'),
+      (snapshot) => {
+        const statuses: Record<string, BookStatus> = {};
+        for (const reading of snapshot.docs) {
+          const status = reading.data().status;
+          if (BOOK_STATUS_VALUES.includes(status as BookStatus)) {
+            statuses[reading.id] = status as BookStatus;
+          }
+        }
+        setReadingStatuses(statuses);
+      },
+      (error) => {
+        handleFirestoreError(error, OperationType.LIST, readingPath);
       }
     );
 
@@ -215,16 +357,21 @@ export default function LibraryDashboard({ user }: LibraryDashboardProps) {
   const filteredBooks = useMemo(() => {
     const term = searchTerm.toLocaleLowerCase('tr').trim();
     const matched = books.filter((book) => {
-      const matchesStatus = statusFilter === 'tumu' || book.status === statusFilter;
+      const matchesStatus =
+        isAdminMode || statusFilter === 'tumu' || book.status === statusFilter;
       const matchesLocation = locationFilter === 'tumu' || book.location === locationFilter;
+      const matchesLanguage = languageFilter === 'tumu' || book.language === languageFilter;
+      const matchesCategory = categoryFilter === 'tumu' || book.category === categoryFilter;
       const matchesSearch =
         !term ||
         book.title.toLocaleLowerCase('tr').includes(term) ||
         book.author.toLocaleLowerCase('tr').includes(term) ||
         book.location.toLocaleLowerCase('tr').includes(term) ||
+        book.language.toLocaleLowerCase('tr').includes(term) ||
+        (book.category || '').toLocaleLowerCase('tr').includes(term) ||
         book.notes.toLocaleLowerCase('tr').includes(term);
 
-      return matchesStatus && matchesLocation && matchesSearch;
+      return matchesStatus && matchesLocation && matchesLanguage && matchesCategory && matchesSearch;
     });
 
     const sorted = [...matched];
@@ -234,6 +381,8 @@ export default function LibraryDashboard({ user }: LibraryDashboardProps) {
           return a.title.localeCompare(b.title, 'tr');
         case 'author_asc':
           return a.author.localeCompare(b.author, 'tr');
+        case 'language_asc':
+          return a.language.localeCompare(b.language, 'tr') || a.title.localeCompare(b.title, 'tr');
         case 'location_asc': {
           const locDiff = a.location.localeCompare(b.location, 'tr', { numeric: true });
           return locDiff !== 0 ? locDiff : a.title.localeCompare(b.title, 'tr');
@@ -245,15 +394,22 @@ export default function LibraryDashboard({ user }: LibraryDashboardProps) {
     });
 
     return sorted;
-  }, [books, searchTerm, statusFilter, locationFilter, sortBy]);
+  }, [books, searchTerm, statusFilter, locationFilter, languageFilter, categoryFilter, sortBy, isAdminMode]);
 
   const hasActiveFilters =
-    searchTerm.trim() !== '' || statusFilter !== 'tumu' || locationFilter !== 'tumu';
+    searchTerm.trim() !== '' ||
+    (!isAdminMode && statusFilter !== 'tumu') ||
+    locationFilter !== 'tumu' ||
+    languageFilter !== 'tumu' ||
+    categoryFilter !== 'tumu';
 
   const clearFilters = () => {
     setSearchTerm('');
     setStatusFilter('tumu');
     setLocationFilter('tumu');
+    setLanguageFilter('tumu');
+    setCategoryFilter('tumu');
+    setCategoryFilter('tumu');
     setScannedBanner(null);
   };
 
@@ -311,6 +467,60 @@ export default function LibraryDashboard({ user }: LibraryDashboardProps) {
     }
   };
 
+  const handleRenameLocation = async (
+    locationId: string | null,
+    oldName: string,
+    rawName: string
+  ): Promise<string> => {
+    const newName = sanitizeLocationName(rawName);
+    const validationError = validateLocationName(newName);
+    if (validationError) throw new Error(validationError);
+    if (newName === oldName) return oldName;
+
+    const normalizedName = newName.toLocaleLowerCase('tr');
+    const duplicate = uniqueLocations.find(
+      (location) =>
+        location.toLocaleLowerCase('tr') !== oldName.toLocaleLowerCase('tr') &&
+        location.toLocaleLowerCase('tr') === normalizedName
+    );
+    if (duplicate) {
+      throw new Error(`"${duplicate}" adlı başka bir koli veya raf zaten var.`);
+    }
+
+    const booksToMove = catalogBooks.filter((book) => book.location.trim() === oldName);
+    if (booksToMove.length > 499) {
+      throw new Error('Bu konumdaki kitap sayısı tek işlem sınırını aşıyor; destek için yöneticinize başvurun.');
+    }
+
+    const path = locationId ? `locations/${locationId}` : 'locations';
+    const batch = writeBatch(db);
+    if (locationId) {
+      batch.update(doc(db, 'locations', locationId), { name: newName });
+    } else {
+      const locationRef = doc(collection(db, 'locations'));
+      batch.set(locationRef, {
+        name: newName,
+        userId: user.uid,
+        createdAt: serverTimestamp(),
+      });
+    }
+    for (const book of booksToMove) {
+      batch.update(doc(db, 'books', book.id), {
+        location: newName,
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    try {
+      await batch.commit();
+      if (selectedLocationInTab === oldName) setSelectedLocationInTab(newName);
+      showToast(`"${oldName}" konumu "${newName}" olarak güncellendi.`);
+      return newName;
+    } catch (error) {
+      handleFirestoreError(error, locationId ? OperationType.UPDATE : OperationType.CREATE, path);
+    }
+  };
+
   const handleDeleteLocation = async (locationId: string, locationName: string) => {
     const path = `locations/${locationId}`;
     try {
@@ -321,6 +531,75 @@ export default function LibraryDashboard({ user }: LibraryDashboardProps) {
     }
   };
 
+  const handleCreateLanguage = async (rawName: string): Promise<string | null> => {
+    const name = sanitizeLanguageName(rawName);
+    if (!name) return null;
+    const existing = languages.find(
+      (language) => language.name.toLocaleLowerCase('tr') === name.toLocaleLowerCase('tr')
+    );
+    if (existing) {
+      showToast(`"${existing.name}" dili zaten kayıtlı.`);
+      return existing.name;
+    }
+
+    const path = 'languages';
+    try {
+      const createdLanguage = await addDoc(collection(db, path), {
+        name,
+        userId: user.uid,
+        createdAt: serverTimestamp(),
+      });
+      setLanguages((current) =>
+        current.some((language) => language.id === createdLanguage.id)
+          ? current
+          : [...current, { id: createdLanguage.id, name, userId: user.uid, createdAt: null }]
+      );
+      showToast(`"${name}" dili eklendi.`);
+      return name;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.CREATE, path);
+    }
+  };
+
+  const handleDeleteLanguage = async (language: BookLanguage) => {
+    if (catalogBooks.some((book) => book.language === language.name)) {
+      throw new Error('Bu dil en az bir kitapta kullanılıyor. Önce ilgili kitapların dilini değiştirin.');
+    }
+    const path = `languages/${language.id}`;
+    try {
+      await deleteDoc(doc(db, 'languages', language.id));
+      showToast(`"${language.name}" dili silindi.`);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.DELETE, path);
+    }
+  };
+
+  const handleCreateCategory = async (rawName: string): Promise<string | null> => {
+    const name = rawName.trim().replace(/\s+/g, ' ').slice(0, 80);
+    if (!name) return null;
+    const existing = categories.find(
+      (category) => category.name.toLocaleLowerCase('tr') === name.toLocaleLowerCase('tr')
+    );
+    if (existing) return existing.name;
+
+    const path = 'categories';
+    try {
+      const createdCategory = await addDoc(collection(db, path), {
+        name,
+        userId: user.uid,
+        createdAt: serverTimestamp(),
+      });
+      setCategories((current) =>
+        current.some((category) => category.id === createdCategory.id)
+          ? current
+          : [...current, { id: createdCategory.id, name, userId: user.uid, createdAt: null }]
+      );
+      return name;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.CREATE, path);
+    }
+  };
+
   const handleSearchBarcodeDetected = useCallback(
     async (rawCode: string) => {
       setIsSearchScannerOpen(false);
@@ -328,6 +607,8 @@ export default function LibraryDashboard({ user }: LibraryDashboardProps) {
       setActiveTab('kitaplar');
       setStatusFilter('tumu');
       setLocationFilter('tumu');
+      setLanguageFilter('tumu');
+      setCategoryFilter('tumu');
       setResolvingScan(true);
       setScannedBanner(null);
 
@@ -337,7 +618,16 @@ export default function LibraryDashboard({ user }: LibraryDashboardProps) {
           b.notes.toLocaleLowerCase('tr').includes(isbnLower)
         );
 
-        const onlineBook = await lookupBookByIsbn(isbn);
+        let onlineBook = await lookupBookByIsbn(isbn);
+        let lookupError: string | undefined;
+        if (!onlineBook && isAdminMode) {
+          try {
+            onlineBook = await lookupBookWithAi(isbn);
+          } catch (error) {
+            lookupError = error instanceof Error ? error.message : String(error);
+            console.error('AI book lookup failed after public catalog lookup:', error);
+          }
+        }
 
         if (directMatch) {
           setSearchTerm(directMatch.title);
@@ -372,6 +662,7 @@ export default function LibraryDashboard({ user }: LibraryDashboardProps) {
             isbn,
             foundOnline: null,
             matchedInLibrary: false,
+            lookupError,
           });
         }
       } catch {
@@ -385,43 +676,83 @@ export default function LibraryDashboard({ user }: LibraryDashboardProps) {
         setResolvingScan(false);
       }
     },
-    [books]
+    [books, isAdminMode]
   );
 
   const handleSaveBook = async (data: BookFormData, keepOpen = false) => {
     if (editingBook) {
       const path = `books/${editingBook.id}`;
-      try {
-        await updateDoc(doc(db, 'books', editingBook.id), {
-          title: data.title,
-          author: data.author,
-          location: data.location,
-          status: data.status,
-          notes: data.notes,
+      const coverImageData = data.coverPhotoFile
+        ? await compressBookCover(data.coverPhotoFile)
+        : null;
+      const batch = writeBatch(db);
+      batch.update(doc(db, 'books', editingBook.id), {
+        title: data.title,
+        author: data.author,
+        location: data.location,
+        language: data.language,
+        category: data.category,
+        notes: data.notes,
+        hasCoverPhoto: coverImageData
+          ? true
+          : data.removeCoverPhoto
+            ? false
+            : Boolean(editingBook.hasCoverPhoto),
+        updatedAt: serverTimestamp(),
+      });
+
+      const coverRef = doc(db, 'bookCovers', editingBook.id);
+      if (coverImageData) {
+        batch.set(coverRef, {
+          imageData: coverImageData,
+          contentType: 'image/jpeg',
           updatedAt: serverTimestamp(),
         });
-        showToast(`"${data.title}" güncellendi.`);
+      } else if (data.removeCoverPhoto) {
+        batch.delete(coverRef);
+      }
+
+      try {
+        await batch.commit();
       } catch (error) {
         handleFirestoreError(error, OperationType.UPDATE, path);
       }
+      showToast(`"${data.title}" güncellendi.`);
     } else {
       const path = 'books';
-      try {
-        await addDoc(collection(db, path), {
-          title: data.title,
-          author: data.author,
-          location: data.location,
-          status: data.status,
-          notes: data.notes,
-          userId: user.uid,
-          createdAt: serverTimestamp(),
+      const bookRef = doc(collection(db, path));
+      const coverImageData = data.coverPhotoFile
+        ? await compressBookCover(data.coverPhotoFile)
+        : null;
+      const batch = writeBatch(db);
+      batch.set(bookRef, {
+        title: data.title,
+        author: data.author,
+        location: data.location,
+        language: data.language,
+        category: data.category,
+        status: 'okunacak',
+        notes: data.notes,
+        hasCoverPhoto: Boolean(coverImageData),
+        userId: user.uid,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      if (coverImageData) {
+        batch.set(doc(db, 'bookCovers', bookRef.id), {
+          imageData: coverImageData,
+          contentType: 'image/jpeg',
           updatedAt: serverTimestamp(),
         });
-        setScannedBanner(null);
-        showToast(`"${data.title}" — ${data.location} konumuna kaydedildi.`);
+      }
+
+      try {
+        await batch.commit();
       } catch (error) {
         handleFirestoreError(error, OperationType.CREATE, path);
       }
+      setScannedBanner(null);
+      showToast(`"${data.title}" — ${data.location} konumuna kaydedildi.`);
     }
 
     if (!keepOpen) {
@@ -434,14 +765,15 @@ export default function LibraryDashboard({ user }: LibraryDashboardProps) {
 
   const handleQuickStatusChange = async (book: Book) => {
     const nextStatus = STATUS_META[book.status].next;
-    const path = `books/${book.id}`;
+    const path = `profiles/${user.uid}/reading/${book.id}`;
     setUpdatingBookId(book.id);
     try {
-      await updateDoc(doc(db, 'books', book.id), {
+      await setDoc(doc(db, 'profiles', user.uid, 'reading', book.id), {
         status: nextStatus,
         updatedAt: serverTimestamp(),
       });
-      showToast(`"${book.title}" → ${STATUS_META[nextStatus].label}`);
+      setReadingStatuses((current) => ({ ...current, [book.id]: nextStatus }));
+      showToast(`"${book.title}" — ${STATUS_META[nextStatus].label} olarak kaydedildi.`);
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, path);
     } finally {
@@ -455,7 +787,12 @@ export default function LibraryDashboard({ user }: LibraryDashboardProps) {
     const path = `books/${target.id}`;
     setDeleting(true);
     try {
-      await deleteDoc(doc(db, 'books', target.id));
+      const batch = writeBatch(db);
+      batch.delete(doc(db, 'books', target.id));
+      if (target.hasCoverPhoto) {
+        batch.delete(doc(db, 'bookCovers', target.id));
+      }
+      await batch.commit();
       setBookToDelete(null);
       showToast(`"${target.title}" kütüphaneden silindi.`);
     } catch (error) {
@@ -468,6 +805,8 @@ export default function LibraryDashboard({ user }: LibraryDashboardProps) {
   const handleJumpToLocation = (loc: string) => {
     setLocationFilter(loc);
     setStatusFilter('tumu');
+    setLanguageFilter('tumu');
+    setCategoryFilter('tumu');
     setSearchTerm('');
     setScannedBanner(null);
     setActiveTab('kitaplar');
@@ -506,36 +845,53 @@ export default function LibraryDashboard({ user }: LibraryDashboardProps) {
                   : 'text-[#57534E] border-transparent hover:text-[#1C1917]'
               }`}
             >
-              Kitaplarım
+              Kitaplar
             </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('konumlar')}
-              className={`py-1 transition-colors cursor-pointer whitespace-nowrap shrink-0 border-b-2 ${
-                activeTab === 'konumlar'
-                  ? 'text-[#1C1917] border-[#9A3412]'
-                  : 'text-[#57534E] border-transparent hover:text-[#1C1917]'
-              }`}
-            >
-              Koliler &amp; Raflar
-            </button>
+            {isAdminMode && (
+              <button
+                type="button"
+                onClick={() => setActiveTab('konumlar')}
+                className={`py-1 transition-colors cursor-pointer whitespace-nowrap shrink-0 border-b-2 ${
+                  activeTab === 'konumlar'
+                    ? 'text-[#1C1917] border-[#9A3412]'
+                    : 'text-[#57534E] border-transparent hover:text-[#1C1917]'
+                }`}
+              >
+                Koliler &amp; Raflar
+              </button>
+            )}
+            {isAdminMode && (
+              <button
+                type="button"
+                onClick={() => setActiveTab('diller')}
+                className={`py-1 transition-colors cursor-pointer whitespace-nowrap shrink-0 border-b-2 ${
+                  activeTab === 'diller'
+                    ? 'text-[#1C1917] border-[#9A3412]'
+                    : 'text-[#57534E] border-transparent hover:text-[#1C1917]'
+                }`}
+              >
+                Diller
+              </button>
+            )}
           </nav>
 
           {/* Zone 3: Primary CTA */}
           <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={handleHeaderAddClick}
-              title={
-                activeTab === 'konumlar' && selectedLocationInTab
-                  ? `${selectedLocationInTab} konumuna kitap ekle`
-                  : 'Yeni kitap ekle'
-              }
-              className="px-4 py-2 rounded-lg bg-[#9A3412] hover:bg-[#7C2D12] text-white text-sm font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
-            >
-              <Plus className="w-4 h-4 shrink-0" />
-              <span>Kitap Ekle</span>
-            </button>
+            {isAdminMode && (
+              <button
+                type="button"
+                onClick={handleHeaderAddClick}
+                title={
+                  activeTab === 'konumlar' && selectedLocationInTab
+                    ? `${selectedLocationInTab} konumuna kitap ekle`
+                    : 'Yeni kitap ekle'
+                }
+                className="px-4 py-2 rounded-lg bg-[#9A3412] hover:bg-[#7C2D12] text-white text-sm font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <Plus className="w-4 h-4 shrink-0" />
+                <span>Kitap Ekle</span>
+              </button>
+            )}
           </div>
         </div>
       </header>
@@ -556,7 +912,7 @@ export default function LibraryDashboard({ user }: LibraryDashboardProps) {
               )}
               <span aria-hidden="true">·</span>
               <span className="font-mono tabular-nums whitespace-nowrap">
-                {uniqueLocations.length} konum
+                {isAdminMode ? 'Admin Paneli' : 'Kişisel Okuma Listesi'}
               </span>
             </div>
 
@@ -570,7 +926,7 @@ export default function LibraryDashboard({ user }: LibraryDashboardProps) {
             </button>
           </div>
 
-          <div className="grid grid-cols-2 sm:grid-cols-4 bg-white border border-[#E6DFD3] rounded-xl divide-y sm:divide-y-0 sm:divide-x divide-[#EFE9DF] overflow-hidden">
+          {!isAdminMode && <div className="grid grid-cols-2 sm:grid-cols-4 bg-white border border-[#E6DFD3] rounded-xl divide-y sm:divide-y-0 sm:divide-x divide-[#EFE9DF] overflow-hidden">
             {(
               [
                 {
@@ -618,16 +974,25 @@ export default function LibraryDashboard({ user }: LibraryDashboardProps) {
                 </button>
               );
             })}
-          </div>
+          </div>}
         </section>
 
-        {activeTab === 'konumlar' ? (
+        {isAdminMode && activeTab === 'diller' ? (
+          <LanguagesView
+            languages={languages}
+            books={catalogBooks}
+            loadError={languagesLoadError}
+            onCreateLanguage={handleCreateLanguage}
+            onDeleteLanguage={handleDeleteLanguage}
+          />
+        ) : isAdminMode && activeTab === 'konumlar' ? (
           <LocationsView
             books={books}
             savedLocations={savedLocations}
             selectedLocation={selectedLocationInTab}
             onSelectCard={setSelectedLocationInTab}
             onCreateLocation={handleCreateLocation}
+            onRenameLocation={handleRenameLocation}
             onDeleteLocation={handleDeleteLocation}
             onViewLocationBooks={handleJumpToLocation}
             onAddBookToLocation={(loc) => openAddModal(loc)}
@@ -699,6 +1064,44 @@ export default function LibraryDashboard({ user }: LibraryDashboardProps) {
                   </select>
 
                   <select
+                    value={languageFilter}
+                    onChange={(e) => setLanguageFilter(e.target.value)}
+                    aria-label="Dile göre filtrele"
+                    className="px-3.5 py-2.5 rounded-lg border border-[#D6CEBE] bg-white text-sm text-[#1C1917] focus:outline-none focus:border-[#9A3412] focus:ring-2 focus:ring-[#9A3412]/15 transition-colors min-w-[145px]"
+                  >
+                    <option value="tumu">Tüm Diller</option>
+                    {Array.from(new Set(books.map((book) => book.language).filter(Boolean)))
+                      .sort((a, b) => a.localeCompare(b, 'tr'))
+                      .map((language) => (
+                        <option key={language} value={language}>
+                          {language}
+                        </option>
+                      ))}
+                  </select>
+
+                  <select
+                    value={categoryFilter}
+                    onChange={(e) => setCategoryFilter(e.target.value)}
+                    aria-label="Kategoriye göre filtrele"
+                    className="px-3.5 py-2.5 rounded-lg border border-[#D6CEBE] bg-white text-sm text-[#1C1917] focus:outline-none focus:border-[#9A3412] focus:ring-2 focus:ring-[#9A3412]/15 transition-colors min-w-[145px]"
+                  >
+                    <option value="tumu">Tüm Kategoriler</option>
+                    {Array.from(
+                      new Set(
+                        books
+                          .map((book) => book.category)
+                          .filter((category): category is string => Boolean(category))
+                      )
+                    )
+                      .sort((a, b) => a.localeCompare(b, 'tr'))
+                      .map((category) => (
+                        <option key={category} value={category}>
+                          {category}
+                        </option>
+                      ))}
+                  </select>
+
+                  <select
                     value={sortBy}
                     onChange={(e) => setSortBy(e.target.value as SortOption)}
                     aria-label="Sıralama"
@@ -707,6 +1110,7 @@ export default function LibraryDashboard({ user }: LibraryDashboardProps) {
                     <option value="newest">En Yeni Eklenen</option>
                     <option value="title_asc">Kitap Adı (A–Z)</option>
                     <option value="author_asc">Yazar (A–Z)</option>
+                    <option value="language_asc">Dile Göre</option>
                     <option value="location_asc">Konuma Göre</option>
                   </select>
                 </div>
@@ -714,7 +1118,7 @@ export default function LibraryDashboard({ user }: LibraryDashboardProps) {
 
               <div className="flex flex-wrap items-center justify-between gap-3">
                 {/* Interactive Segmented Status Filter */}
-                <div
+                {!isAdminMode && <div
                   role="tablist"
                   aria-label="Okuma durumu filtresi"
                   className="inline-flex items-center gap-1 p-1 bg-[#F3EEE6] rounded-lg overflow-x-auto max-w-full"
@@ -745,7 +1149,7 @@ export default function LibraryDashboard({ user }: LibraryDashboardProps) {
                       </button>
                     );
                   })}
-                </div>
+                </div>}
 
                 <div className="flex items-center gap-3 text-xs text-[#78716C]">
                   {!loading && books.length > 0 && (
@@ -772,7 +1176,7 @@ export default function LibraryDashboard({ user }: LibraryDashboardProps) {
             </div>
 
             {/* Scanned book not in library quick-add banner */}
-            {scannedBanner && !scannedBanner.matchedInLibrary && (
+            {isAdminMode && scannedBanner && !scannedBanner.matchedInLibrary && (
               <div className="bg-white border border-[#E6DFD3] rounded-xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                 <div className="space-y-0.5 min-w-0">
                   {scannedBanner.foundOnline ? (
@@ -793,8 +1197,9 @@ export default function LibraryDashboard({ user }: LibraryDashboardProps) {
                         ISBN {scannedBanner.isbn} kütüphanenizde bulunamadı
                       </p>
                       <p className="text-xs text-[#57534E]">
-                        Çevrimiçi kaynaklarda da eşleşme çıkmadı; isterseniz bilgilerini elle
-                        ekleyebilirsiniz.
+                        {scannedBanner.lookupError
+                          ? `AI araması tamamlanamadı: ${scannedBanner.lookupError}`
+                          : 'Çevrimiçi kaynaklarda da eşleşme çıkmadı; isterseniz bilgilerini elle ekleyebilirsiniz.'}
                       </p>
                     </>
                   )}
@@ -862,11 +1267,14 @@ export default function LibraryDashboard({ user }: LibraryDashboardProps) {
                 </h2>
                 <p className="text-sm text-[#57534E] max-w-md mx-auto leading-relaxed">
                   {books.length === 0
-                    ? 'Önce Koliler & Raflar sekmesinden konumlarınızı tanımlayabilir veya doğrudan ilk kitabınızı ekleyebilirsiniz.'
+                    ? isAdminMode
+                      ? 'Admin Paneli üzerinden önce konumları tanımlayın ve kitap kataloğunu oluşturun.'
+                      : 'Kütüphane yöneticisi henüz kitap eklememiş.'
                     : 'Arama kelimesini değiştirebilir veya aktif filtreleri temizleyebilirsiniz.'}
                 </p>
-                <div className="pt-2 flex flex-wrap items-center justify-center gap-2.5">
-                  {books.length === 0 ? (
+                {isAdminMode && (
+                  <div className="pt-2 flex flex-wrap items-center justify-center gap-2.5">
+                    {books.length === 0 ? (
                     <>
                       <button
                         type="button"
@@ -893,7 +1301,8 @@ export default function LibraryDashboard({ user }: LibraryDashboardProps) {
                       Filtreleri Temizle
                     </button>
                   )}
-                </div>
+                  </div>
+                )}
               </div>
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -908,37 +1317,50 @@ export default function LibraryDashboard({ user }: LibraryDashboardProps) {
                     >
                       <div>
                         <div className="flex items-start justify-between gap-3">
-                          <div className="min-w-0">
-                            <h3 className="font-serif text-lg font-medium text-[#1C1917] leading-snug break-words">
-                              {book.title}
-                            </h3>
-                            <p className="text-sm text-[#57534E] mt-0.5 break-words">
-                              {book.author}
-                            </p>
+                          <div className="flex min-w-0 items-start gap-3">
+                            <BookCover
+                              bookId={book.id}
+                              title={book.title}
+                              hasCoverPhoto={book.hasCoverPhoto}
+                            />
+                            <div className="min-w-0">
+                              <h3 className="font-serif text-lg font-medium text-[#1C1917] leading-snug break-words">
+                                {book.title}
+                              </h3>
+                              <p className="text-sm text-[#57534E] mt-0.5 break-words">
+                                {book.author}
+                              </p>
+                            </div>
                           </div>
 
-                          <div className="flex items-center gap-0.5 shrink-0 -mr-1.5 -mt-1">
-                            <button
-                              type="button"
-                              onClick={() => openEditModal(book)}
-                              title="Kitabı düzenle"
-                              aria-label={`${book.title} kitabını düzenle`}
-                              className="w-9 h-9 rounded-lg text-[#78716C] hover:text-[#1C1917] hover:bg-[#F3EEE6] flex items-center justify-center transition-colors cursor-pointer"
-                            >
-                              <Pencil className="w-4 h-4" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setBookToDelete(book)}
-                              title="Kitabı sil"
-                              aria-label={`${book.title} kitabını sil`}
-                              className="w-9 h-9 rounded-lg text-[#78716C] hover:text-[#B91C1C] hover:bg-[#FEF2F2] flex items-center justify-center transition-colors cursor-pointer"
-                            >
-                              <Trash2 className="w-4 h-4" />
-                            </button>
-                          </div>
+                          {isAdminMode && (
+                            <div className="flex items-center gap-0.5 shrink-0 -mr-1.5 -mt-1">
+                              <button
+                                type="button"
+                                onClick={() => openEditModal(book)}
+                                title="Kitabı düzenle"
+                                aria-label={`${book.title} kitabını düzenle`}
+                                className="w-9 h-9 rounded-lg text-[#78716C] hover:text-[#1C1917] hover:bg-[#F3EEE6] flex items-center justify-center transition-colors cursor-pointer"
+                              >
+                                <Pencil className="w-4 h-4" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setBookToDelete(book)}
+                                title="Kitabı sil"
+                                aria-label={`${book.title} kitabını sil`}
+                                className="w-9 h-9 rounded-lg text-[#78716C] hover:text-[#B91C1C] hover:bg-[#FEF2F2] flex items-center justify-center transition-colors cursor-pointer"
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </button>
+                            </div>
+                          )}
                         </div>
 
+                        <p className="text-xs text-[#78716C] mt-2">
+                          {book.category || 'Kategori belirtilmemiş'} <span aria-hidden="true">·</span>{' '}
+                          {book.language || 'Dil belirtilmemiş'}
+                        </p>
                         {book.notes && (
                           <p className="text-xs text-[#57534E] mt-3 leading-relaxed break-words">
                             {book.notes}
@@ -957,7 +1379,7 @@ export default function LibraryDashboard({ user }: LibraryDashboardProps) {
                           <span className="truncate">{book.location}</span>
                         </button>
 
-                        <button
+                        {!isAdminMode && <button
                           type="button"
                           disabled={isUpdating}
                           onClick={() => void handleQuickStatusChange(book)}
@@ -966,7 +1388,7 @@ export default function LibraryDashboard({ user }: LibraryDashboardProps) {
                         >
                           {meta.icon}
                           <span>{meta.label}</span>
-                        </button>
+                        </button>}
                       </div>
                     </article>
                   );
@@ -992,19 +1414,32 @@ export default function LibraryDashboard({ user }: LibraryDashboardProps) {
         }}
         onSave={handleSaveBook}
         onCreateLocation={handleCreateLocation}
+        onCreateCategory={handleCreateCategory}
         editingBook={editingBook}
         initialLocation={modalInitialLocation}
         prefillData={modalPrefillData}
         existingLocations={uniqueLocations}
+        existingLanguages={languages.map((language) => language.name)}
+        categories={categories}
       />
 
-      <BarcodeScanner
-        isOpen={isSearchScannerOpen}
-        title="Barkodla Kütüphanede Ara"
-        subtitle="Kitabın arkasındaki barkodu okutarak hangi kolide olduğunu hemen kontrol edin."
-        onDetected={(code) => void handleSearchBarcodeDetected(code)}
-        onClose={() => setIsSearchScannerOpen(false)}
-      />
+      {isSearchScannerOpen && (
+        <Suspense
+          fallback={
+            <div className="fixed inset-0 z-50 grid place-items-center bg-black/50 text-white" role="status">
+              Barkod tarayıcı yükleniyor...
+            </div>
+          }
+        >
+          <BarcodeScanner
+            isOpen
+            title="Barkodla Kütüphanede Ara"
+            subtitle="Kitabın arkasındaki barkodu okutarak hangi kolide olduğunu hemen kontrol edin."
+            onDetected={(code) => void handleSearchBarcodeDetected(code)}
+            onClose={() => setIsSearchScannerOpen(false)}
+          />
+        </Suspense>
+      )}
 
       <ConfirmDeleteModal
         book={bookToDelete}

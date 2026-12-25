@@ -5,7 +5,17 @@ import {
   StorageLocation,
   validateLocationName,
 } from '../types/book';
-import { Archive, ArrowRight, Check, Loader2, Plus, Search, Trash2, X } from 'lucide-react';
+import {
+  Archive,
+  ArrowRight,
+  Check,
+  Loader2,
+  Pencil,
+  Plus,
+  Search,
+  Trash2,
+  X,
+} from 'lucide-react';
 
 interface LocationsViewProps {
   books: Book[];
@@ -13,6 +23,11 @@ interface LocationsViewProps {
   selectedLocation: string | null;
   onSelectCard: (location: string | null) => void;
   onCreateLocation: (name: string) => Promise<string | null>;
+  onRenameLocation: (
+    locationId: string | null,
+    oldName: string,
+    newName: string
+  ) => Promise<string | null>;
   onDeleteLocation: (locationId: string, locationName: string) => Promise<void>;
   onViewLocationBooks: (location: string) => void;
   onAddBookToLocation: (location: string) => void;
@@ -34,6 +49,7 @@ export default function LocationsView({
   selectedLocation,
   onSelectCard,
   onCreateLocation,
+  onRenameLocation,
   onDeleteLocation,
   onViewLocationBooks,
   onAddBookToLocation,
@@ -43,6 +59,10 @@ export default function LocationsView({
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState('');
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [editingLocation, setEditingLocation] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
+  const [renamingLocation, setRenamingLocation] = useState(false);
+  const [renameError, setRenameError] = useState('');
 
   const groups = useMemo<LocationGroup[]>(() => {
     const map = new Map<string, { savedLocationId: string | null; books: Book[] }>();
@@ -133,6 +153,39 @@ export default function LocationsView({
       }
     } finally {
       setDeletingId(null);
+    }
+  };
+
+  const handleRenameSubmit = async (
+    event: React.FormEvent,
+    group: LocationGroup
+  ) => {
+    event.preventDefault();
+    event.stopPropagation();
+    setRenameError('');
+    const validationError = validateLocationName(renameDraft);
+    if (validationError) {
+      setRenameError(validationError);
+      return;
+    }
+
+    setRenamingLocation(true);
+    try {
+      const renamedLocation = await onRenameLocation(
+        group.savedLocationId,
+        group.location,
+        renameDraft
+      );
+      if (renamedLocation) {
+        if (selectedLocation === group.location) onSelectCard(renamedLocation);
+        setEditingLocation(null);
+      }
+    } catch (error) {
+      setRenameError(
+        error instanceof Error ? error.message : 'Konum adı güncellenirken bir hata oluştu.'
+      );
+    } finally {
+      setRenamingLocation(false);
     }
   };
 
@@ -277,16 +330,7 @@ export default function LocationsView({
               <article
                 key={group.location}
                 onClick={() => onSelectCard(isSelected ? null : group.location)}
-                role="button"
-                tabIndex={0}
-                aria-pressed={isSelected}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' || e.key === ' ') {
-                    e.preventDefault();
-                    onSelectCard(isSelected ? null : group.location);
-                  }
-                }}
-                className={`rounded-xl p-5 flex flex-col justify-between transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9A3412] ${
+                className={`rounded-xl p-5 flex flex-col justify-between transition-colors cursor-pointer ${
                   isSelected
                     ? 'bg-[#FAF7F2] border border-[#9A3412]'
                     : 'bg-white border border-[#E6DFD3] hover:border-[#C7BBAE]'
@@ -295,9 +339,87 @@ export default function LocationsView({
                 <div>
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
-                      <h3 className="font-serif text-lg font-medium text-[#1C1917] truncate">
-                        {group.location}
-                      </h3>
+                      {editingLocation === group.location ? (
+                        <form
+                          onSubmit={(event) => void handleRenameSubmit(event, group)}
+                          onClick={(event) => event.stopPropagation()}
+                          className="space-y-1.5"
+                        >
+                          <div className="flex items-center gap-1.5">
+                            <input
+                              autoFocus
+                              type="text"
+                              required
+                              maxLength={BOOK_CONSTRAINTS.LOCATION_MAX}
+                              aria-label={`${group.location} için yeni koli veya raf adı`}
+                              value={renameDraft}
+                              onChange={(event) => setRenameDraft(event.target.value)}
+                              className="min-w-0 flex-1 rounded-md border border-[#D6CEBE] bg-white px-2 py-1 text-sm text-[#1C1917] focus:border-[#9A3412] focus:outline-none focus:ring-2 focus:ring-[#9A3412]/15"
+                            />
+                            <button
+                              type="submit"
+                              disabled={renamingLocation || !renameDraft.trim()}
+                              aria-label="Konum adını kaydet"
+                              title="Kaydet"
+                              className="rounded-md p-1.5 text-[#166534] hover:bg-[#F0FDF4] disabled:opacity-50 cursor-pointer"
+                            >
+                              {renamingLocation ? (
+                                <Loader2 className="h-4 w-4 animate-spin" />
+                              ) : (
+                                <Check className="h-4 w-4" />
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={renamingLocation}
+                              onClick={() => {
+                                setEditingLocation(null);
+                                setRenameError('');
+                              }}
+                              aria-label="Düzenlemeyi iptal et"
+                              title="İptal"
+                              className="rounded-md p-1.5 text-[#57534E] hover:bg-[#F3EEE6] disabled:opacity-50 cursor-pointer"
+                            >
+                              <X className="h-4 w-4" />
+                            </button>
+                          </div>
+                          {renameError && (
+                            <p role="alert" className="text-xs text-[#991B1B]">
+                              {renameError}
+                            </p>
+                          )}
+                        </form>
+                      ) : (
+                        <div className="flex items-center gap-1">
+                          <h3 className="min-w-0 flex-1 truncate font-serif text-lg font-medium text-[#1C1917]">
+                            <button
+                              type="button"
+                              aria-pressed={isSelected}
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                onSelectCard(isSelected ? null : group.location);
+                              }}
+                              className="text-left cursor-pointer focus-visible:outline-none focus-visible:underline"
+                            >
+                              {group.location}
+                            </button>
+                          </h3>
+                          <button
+                            type="button"
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              setEditingLocation(group.location);
+                              setRenameDraft(group.location);
+                              setRenameError('');
+                            }}
+                            aria-label={`${group.location} adını düzenle`}
+                            title="Koli / raf adını düzenle"
+                            className="shrink-0 rounded-md p-1.5 text-[#78716C] hover:bg-[#F3EEE6] hover:text-[#1C1917] cursor-pointer"
+                          >
+                            <Pencil className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      )}
                       {isSelected && (
                         <p className="text-xs font-medium text-[#9A3412] mt-0.5 flex items-center gap-1">
                           <Check className="w-3.5 h-3.5 shrink-0" />

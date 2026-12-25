@@ -2,39 +2,33 @@ rules_version = '2';
 
 service cloud.firestore {
   match /databases/{database}/documents {
-    // Global default-deny safety net
     match /{document=**} {
       allow read, write: if false;
     }
 
-    // Reusable primitives
     function isValidId(id) {
-      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
-    }
-
-    function incoming() {
-      return request.resource.data;
-    }
-
-    function existing() {
-      return resource.data;
+      return id is string
+        && id.size() >= 1
+        && id.size() <= 128
+        && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
     function isSignedIn() {
       return request.auth != null;
     }
 
-    function isVerifiedUser() {
-      return isSignedIn() && request.auth.token.email_verified == true;
+    function isAdmin() {
+      return isSignedIn()
+        && request.auth.token.email == 'bora1n@hotmail.com'
+        && request.auth.token.email_verified == true;
     }
 
-    // Validation blueprints synchronized verbatim with firebase-blueprint.json
     function isValidBook(data) {
       return data.keys().hasAll([
         'title',
         'author',
         'location',
-        'status',
+        'language',
         'notes',
         'userId',
         'createdAt',
@@ -44,96 +38,159 @@ service cloud.firestore {
         'title',
         'author',
         'location',
-        'status',
+        'language',
         'notes',
         'userId',
         'createdAt',
-        'updatedAt'
+        'updatedAt',
+        'status',
+        'hasCoverPhoto',
+        'category'
       ])
       && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
       && data.author is string && data.author.size() >= 1 && data.author.size() <= 150
       && data.location is string && data.location.size() >= 1 && data.location.size() <= 100
-      && data.status is string && data.status in ['okunacak', 'okunuyor', 'okundu']
+      && data.language is string && data.language.size() >= 1 && data.language.size() <= 80
+      && (!data.keys().hasAny(['category'])
+        || (data.category is string && data.category.size() >= 1 && data.category.size() <= 80))
       && data.notes is string && data.notes.size() <= 500
-      && data.userId is string && isValidId(data.userId) && data.userId == request.auth.uid
+      && data.userId is string && isValidId(data.userId)
+      && (!data.keys().hasAny(['status'])
+        || (data.status is string && data.status in ['okunacak', 'okunuyor', 'okundu']))
+      && (!data.keys().hasAny(['hasCoverPhoto']) || data.hasCoverPhoto is bool)
       && data.createdAt is timestamp
       && data.updatedAt is timestamp;
     }
 
     function isValidLocation(data) {
-      return data.keys().hasAll([
-        'name',
-        'userId',
-        'createdAt'
-      ])
-      && data.keys().hasOnly([
-        'name',
-        'userId',
-        'createdAt'
-      ])
+      return data.keys().hasAll(['name', 'userId', 'createdAt'])
+      && data.keys().hasOnly(['name', 'userId', 'createdAt'])
       && data.name is string && data.name.size() >= 1 && data.name.size() <= 100
-      && data.userId is string && isValidId(data.userId) && data.userId == request.auth.uid
+      && data.userId is string && isValidId(data.userId)
       && data.createdAt is timestamp;
     }
 
+    function isValidLanguage(data) {
+      return data.keys().hasAll(['name', 'userId', 'createdAt'])
+      && data.keys().hasOnly(['name', 'userId', 'createdAt'])
+      && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
+      && data.userId is string && isValidId(data.userId)
+      && data.createdAt is timestamp;
+    }
+
+    function isValidCategory(data) {
+      return data.keys().hasAll(['name', 'userId', 'createdAt'])
+      && data.keys().hasOnly(['name', 'userId', 'createdAt'])
+      && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
+      && data.userId is string && isValidId(data.userId)
+      && data.createdAt is timestamp;
+    }
+
+    function isValidReadingProgress(data) {
+      return data.keys().hasAll(['status', 'updatedAt'])
+      && data.keys().hasOnly(['status', 'updatedAt'])
+      && data.status is string
+      && data.status in ['okunacak', 'okunuyor', 'okundu']
+      && data.updatedAt is timestamp;
+    }
+
     match /books/{bookId} {
-      allow get: if isSignedIn()
-        && isValidId(bookId)
-        && existing().userId == request.auth.uid;
+      allow get, list: if isSignedIn();
 
-      allow list: if isSignedIn()
-        && existing().userId == request.auth.uid;
-
-      allow create: if isVerifiedUser()
+      allow create: if isSignedIn()
         && isValidId(bookId)
-        && isValidBook(incoming())
-        && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time;
+        && isValidBook(request.resource.data)
+        && request.resource.data.userId == request.auth.uid
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time
+        && isAdmin();
 
-      allow update: if isVerifiedUser()
+      allow update: if isAdmin()
         && isValidId(bookId)
-        && isValidBook(incoming())
-        && existing().userId == request.auth.uid
-        && incoming().userId == existing().userId
-        && incoming().createdAt == existing().createdAt
-        && incoming().updatedAt == request.time
-        && (
-          // Action: Quick status change
-          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
-          ||
-          // Action: Edit book details
-          incoming().diff(existing()).affectedKeys().hasOnly(['title', 'author', 'location', 'status', 'notes', 'updatedAt'])
-        );
+        && isValidBook(request.resource.data)
+        && resource.data.userId == request.resource.data.userId
+        && resource.data.createdAt == request.resource.data.createdAt
+        && request.resource.data.updatedAt == request.time;
 
-      allow delete: if isVerifiedUser()
-        && isValidId(bookId)
-        && existing().userId == request.auth.uid;
+      allow delete: if isAdmin() && isValidId(bookId);
     }
 
     match /locations/{locationId} {
-      allow get: if isSignedIn()
-        && isValidId(locationId)
-        && existing().userId == request.auth.uid;
+      allow get, list: if isSignedIn();
 
-      allow list: if isSignedIn()
-        && existing().userId == request.auth.uid;
-
-      allow create: if isVerifiedUser()
+      allow create: if isAdmin()
         && isValidId(locationId)
-        && isValidLocation(incoming())
-        && incoming().createdAt == request.time;
+        && isValidLocation(request.resource.data)
+        && request.resource.data.userId == request.auth.uid
+        && request.resource.data.createdAt == request.time;
 
-      allow update: if isVerifiedUser()
+      allow update: if isAdmin()
         && isValidId(locationId)
-        && isValidLocation(incoming())
-        && existing().userId == request.auth.uid
-        && incoming().userId == existing().userId
-        && incoming().createdAt == existing().createdAt
-        && incoming().diff(existing()).affectedKeys().hasOnly(['name']);
+        && isValidLocation(request.resource.data)
+        && resource.data.userId == request.resource.data.userId
+        && resource.data.createdAt == request.resource.data.createdAt;
 
-      allow delete: if isVerifiedUser()
-        && isValidId(locationId)
-        && existing().userId == request.auth.uid;
+      allow delete: if isAdmin() && isValidId(locationId);
+    }
+
+    match /languages/{languageId} {
+      allow get, list: if isSignedIn();
+
+      allow create: if isAdmin()
+        && isValidId(languageId)
+        && isValidLanguage(request.resource.data)
+        && request.resource.data.userId == request.auth.uid
+        && request.resource.data.createdAt == request.time;
+
+      allow update: if isAdmin()
+        && isValidId(languageId)
+        && isValidLanguage(request.resource.data)
+        && resource.data.userId == request.resource.data.userId
+        && resource.data.createdAt == request.resource.data.createdAt;
+
+      allow delete: if isAdmin() && isValidId(languageId);
+    }
+
+    match /categories/{categoryId} {
+      allow get, list: if isSignedIn();
+
+      allow create: if isAdmin()
+        && isValidId(categoryId)
+        && isValidCategory(request.resource.data)
+        && request.resource.data.userId == request.auth.uid
+        && request.resource.data.createdAt == request.time;
+
+      allow update, delete: if false;
+    }
+
+    match /bookCovers/{bookId} {
+      allow get: if isSignedIn() && isValidId(bookId);
+
+      allow create, update: if isAdmin()
+        && isValidId(bookId)
+        && request.resource.data.keys().hasAll(['imageData', 'contentType', 'updatedAt'])
+        && request.resource.data.keys().hasOnly(['imageData', 'contentType', 'updatedAt'])
+        && request.resource.data.imageData is string
+        && request.resource.data.imageData.size() <= 800000
+        && request.resource.data.contentType == 'image/jpeg'
+        && request.resource.data.updatedAt == request.time;
+
+      allow delete: if isAdmin() && isValidId(bookId);
+    }
+
+    match /profiles/{profileId}/reading/{bookId} {
+      allow get, list: if isSignedIn() && request.auth.uid == profileId;
+
+      allow create, update: if isSignedIn()
+        && request.auth.uid == profileId
+        && isValidId(bookId)
+        && exists(/databases/$(database)/documents/books/$(bookId))
+        && isValidReadingProgress(request.resource.data)
+        && request.resource.data.updatedAt == request.time;
+
+      allow delete: if isSignedIn()
+        && request.auth.uid == profileId
+        && isValidId(bookId);
     }
   }
 }

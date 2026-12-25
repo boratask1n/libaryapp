@@ -1,8 +1,9 @@
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { lazy, Suspense, useState, useEffect, useRef, useCallback } from 'react';
 import {
   Book,
+  BookCategory,
   BookFormData,
-  BookStatus,
+  BOOK_CATEGORIES,
   BOOK_CONSTRAINTS,
   sanitizeBookFormData,
   validateBookFormData,
@@ -15,7 +16,13 @@ import {
   normalizeIsbn,
   searchBooksOnline,
 } from '../lib/bookLookup';
-import BarcodeScanner from './BarcodeScanner';
+import {
+  lookupBookByCoverPhoto,
+  lookupBookWithAi,
+  suggestBookCategory,
+} from '../lib/aiBookLookup';
+import { doc, getDoc } from 'firebase/firestore';
+import { db } from '../lib/firebase';
 import {
   X,
   Loader2,
@@ -24,40 +31,82 @@ import {
   Search,
   BookOpen,
   Plus,
+  Camera,
+  ImagePlus,
+  Trash2,
+  Sparkles,
 } from 'lucide-react';
+
+const BarcodeScanner = lazy(() => import('./BarcodeScanner'));
 
 interface BookModalProps {
   isOpen: boolean;
   onClose: () => void;
   onSave: (data: BookFormData, keepOpen?: boolean) => Promise<void>;
   onCreateLocation: (name: string) => Promise<string | null>;
+  onCreateCategory: (name: string) => Promise<string | null>;
   editingBook: Book | null;
   initialLocation?: string;
   prefillData?: Partial<BookFormData> | null;
   existingLocations: string[];
+  existingLanguages: string[];
+  categories: BookCategory[];
 }
 
-const STATUS_OPTIONS: { value: BookStatus; label: string }[] = [
-  { value: 'okunacak', label: 'Okunacak' },
-  { value: 'okunuyor', label: 'Okunuyor' },
-  { value: 'okundu', label: 'Okundu' },
-];
+function getSaveErrorMessage(error: unknown): string {
+  const rawMessage = error instanceof Error ? error.message : String(error);
+  let message = rawMessage;
+
+  try {
+    const parsed = JSON.parse(rawMessage) as { error?: unknown };
+    if (typeof parsed.error === 'string') {
+      message = parsed.error;
+    }
+  } catch {
+    // Keep the original error message when it is not serialized JSON.
+  }
+
+  if (message.toLowerCase().includes('permission') || message.toLowerCase().includes('insufficient')) {
+    return 'Firebase kaydetme iznini reddetti. Admin hesabıyla giriş yaptığınızı ve Firebase projesine güncel Firestore kurallarının yüklendiğini kontrol edin.';
+  }
+  if (
+    message.toLowerCase().includes('resource-exhausted') ||
+    message.toLowerCase().includes('maximum size')
+  ) {
+    return 'Firestore ücretsiz kota veya görsel boyutu sınırı aşıldı. Daha küçük bir fotoğraf deneyin ya da kota yenilenince tekrar kaydedin.';
+  }
+
+  return `Kayıt sırasında hata oluştu: ${message}`;
+}
 
 export default function BookModal({
   isOpen,
   onClose,
   onSave,
   onCreateLocation,
+  onCreateCategory,
   editingBook,
   initialLocation = '',
   prefillData = null,
   existingLocations,
+  existingLanguages,
+  categories,
 }: BookModalProps) {
   const [title, setTitle] = useState('');
   const [author, setAuthor] = useState('');
   const [location, setLocation] = useState('');
-  const [status, setStatus] = useState<BookStatus>('okunacak');
+  const [language, setLanguage] = useState('');
+  const [category, setCategory] = useState('');
+  const [suggestingCategory, setSuggestingCategory] = useState(false);
+  const [categorySuggestionMessage, setCategorySuggestionMessage] = useState('');
+  const [newCategoryDraft, setNewCategoryDraft] = useState('');
+  const [creatingCategory, setCreatingCategory] = useState(false);
   const [notes, setNotes] = useState('');
+  const [coverPhotoFile, setCoverPhotoFile] = useState<File | null>(null);
+  const [removeCoverPhoto, setRemoveCoverPhoto] = useState(false);
+  const [existingCoverPhotoUrl, setExistingCoverPhotoUrl] = useState<string | null>(null);
+  const [coverPhotoPreviewUrl, setCoverPhotoPreviewUrl] = useState<string | null>(null);
+  const [photoError, setPhotoError] = useState('');
   const [saving, setSaving] = useState(false);
   const [validationError, setValidationError] = useState('');
   const [batchCount, setBatchCount] = useState(0);
@@ -82,16 +131,25 @@ export default function BookModal({
   const titleInputRef = useRef<HTMLInputElement>(null);
   const locationSelectRef = useRef<HTMLSelectElement>(null);
   const newLocationInputRef = useRef<HTMLInputElement>(null);
+  const cameraInputRef = useRef<HTMLInputElement>(null);
+  const galleryInputRef = useRef<HTMLInputElement>(null);
+  const coverScanInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (!isOpen) return;
 
     setValidationError('');
+    setPhotoError('');
+    setCoverPhotoFile(null);
+    setRemoveCoverPhoto(false);
+    setExistingCoverPhotoUrl(null);
     setBatchCount(0);
     setLookupQuery('');
     setLookupResults([]);
     setLookupFeedback(null);
     setIsScannerOpen(false);
+    setCategorySuggestionMessage('');
+    setSuggestingCategory(false);
     setNewLocationDraft('');
     setNewLocationError('');
     setShowNewLocationInput(existingLocations.length === 0);
@@ -100,14 +158,18 @@ export default function BookModal({
       setTitle(editingBook.title);
       setAuthor(editingBook.author);
       setLocation(editingBook.location);
-      setStatus(editingBook.status);
+      setLanguage(editingBook.language);
+      setCategory(editingBook.category || '');
+      setNewCategoryDraft('');
       setNotes(editingBook.notes || '');
     } else {
       const targetLocation = prefillData?.location || initialLocation || '';
       setTitle(prefillData?.title || '');
       setAuthor(prefillData?.author || '');
       setLocation(targetLocation);
-      setStatus(prefillData?.status || 'okunacak');
+      setLanguage(prefillData?.language || '');
+      setCategory(prefillData?.category || '');
+      setNewCategoryDraft('');
       setNotes(prefillData?.notes || '');
     }
 
@@ -120,7 +182,40 @@ export default function BookModal({
     }, 50);
 
     return () => window.clearTimeout(timer);
-  }, [editingBook, initialLocation, prefillData, isOpen, existingLocations.length]);
+  }, [editingBook, initialLocation, prefillData, isOpen]);
+
+  useEffect(() => {
+    if (!isOpen || !editingBook?.hasCoverPhoto) return;
+
+    let active = true;
+    void getDoc(doc(db, 'bookCovers', editingBook.id))
+      .then((snapshot) => {
+        const imageData = snapshot.data()?.imageData;
+        if (active && typeof imageData === 'string') {
+          setExistingCoverPhotoUrl(imageData);
+        }
+      })
+      .catch((error: unknown) => {
+        console.error(`Failed to load the cover photo for book ${editingBook.id}:`, error);
+        if (active) setPhotoError('Mevcut kitap fotoğrafı yüklenemedi.');
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [editingBook, isOpen]);
+
+  useEffect(() => {
+    if (coverPhotoFile) {
+      const previewUrl = URL.createObjectURL(coverPhotoFile);
+      setCoverPhotoPreviewUrl(previewUrl);
+      return () => URL.revokeObjectURL(previewUrl);
+    }
+
+    setCoverPhotoPreviewUrl(
+      isOpen && !removeCoverPhoto ? existingCoverPhotoUrl : null
+    );
+  }, [coverPhotoFile, existingCoverPhotoUrl, isOpen, removeCoverPhoto]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -136,9 +231,7 @@ export default function BookModal({
   const applyLookupResult = useCallback(
     (result: BookLookupResult) => {
       setTitle(result.title.slice(0, BOOK_CONSTRAINTS.TITLE_MAX));
-      if (result.author) {
-        setAuthor(result.author.slice(0, BOOK_CONSTRAINTS.AUTHOR_MAX));
-      }
+      setAuthor(result.author.slice(0, BOOK_CONSTRAINTS.AUTHOR_MAX));
       const autoNote = formatLookupNote(result);
       if (autoNote) {
         setNotes(autoNote.slice(0, BOOK_CONSTRAINTS.NOTES_MAX));
@@ -172,12 +265,17 @@ export default function BookModal({
 
       if (results.length === 0) {
         if (isIsbnQuery && normalizedIsbn) {
+          const aiResult = await lookupBookWithAi(normalizedIsbn);
+          if (aiResult) {
+            applyLookupResult(aiResult);
+            return;
+          }
           if (!notes.trim()) {
             setNotes(`ISBN: ${normalizedIsbn}`);
           }
           setLookupFeedback({
             type: 'info',
-            text: `ISBN (${normalizedIsbn}) çevrimiçi kaynaklarda bulunamadı. Kitap bilgilerini elle doldurabilirsiniz.`,
+            text: `ISBN (${normalizedIsbn}) kitap kataloglarında ve AI web aramasında bulunamadı. Bilgileri elle doldurabilirsiniz.`,
           });
         } else {
           setLookupFeedback({
@@ -193,10 +291,13 @@ export default function BookModal({
       } else {
         setLookupResults(results);
       }
-    } catch {
+    } catch (error) {
+      const errorMessage = error instanceof Error ? error.message : String(error);
       setLookupFeedback({
         type: 'error',
-        text: 'Kitap arama servisine ulaşılamadı. İnternet bağlantınızı kontrol edip tekrar deneyin.',
+        text: errorMessage.includes('GEMINI_API_KEY')
+          ? 'AI araması için GEMINI_API_KEY değerini Vercel sunucu ortamında tanımlayın.'
+          : 'Kitap arama servisine ulaşılamadı. İnternet bağlantınızı kontrol edip tekrar deneyin.',
       });
     } finally {
       setLookupLoading(false);
@@ -213,7 +314,10 @@ export default function BookModal({
       setLookupResults([]);
 
       try {
-        const result = await lookupBookByIsbn(isbn || rawCode);
+        let result = await lookupBookByIsbn(isbn || rawCode);
+        if (!result && isbn) {
+          result = await lookupBookWithAi(isbn);
+        }
         if (result) {
           applyLookupResult(result);
         } else {
@@ -228,8 +332,8 @@ export default function BookModal({
         }
       } catch {
         setLookupFeedback({
-          type: 'error',
-          text: 'Barkod okundu fakat kitap bilgileri alınamadı. Lütfen tekrar deneyin veya elle girin.',
+          type: 'info',
+          text: 'Kitap kataloglarında eşleşme bulunamadı ve AI araması kullanılamıyor. Gemini anahtarını sunucu ortamında tanımlayın veya bilgileri elle girin.',
         });
       } finally {
         setLookupLoading(false);
@@ -237,6 +341,48 @@ export default function BookModal({
     },
     [applyLookupResult, notes]
   );
+
+  const handleCoverScanSelected = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    if (!file.type.startsWith('image/')) {
+      setLookupFeedback({ type: 'error', text: 'Kitap kapağının net bir fotoğrafını seçin.' });
+      return;
+    }
+    if (file.size > 10 * 1024 * 1024) {
+      setLookupFeedback({
+        type: 'error',
+        text: 'Kapak fotoğrafı en fazla 10 MB olabilir. Daha küçük bir görsel deneyin.',
+      });
+      return;
+    }
+
+    setLookupLoading(true);
+    setLookupFeedback(null);
+    setLookupResults([]);
+    try {
+      const result = await lookupBookByCoverPhoto(file);
+      if (result) {
+        applyLookupResult(result);
+      } else {
+        setLookupFeedback({
+          type: 'info',
+          text: 'Kapaktaki kitap net olarak eşleştirilemedi. Başlık ve yazar görünür olacak şekilde tekrar deneyin veya elle arayın.',
+        });
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      setLookupFeedback({
+        type: 'error',
+        text: message.includes('GEMINI_API_KEY')
+          ? 'Kapak taraması için GEMINI_API_KEY değerini Vercel sunucu ortamında tanımlayın.'
+          : `Kapak taraması başarısız oldu: ${message}`,
+      });
+    } finally {
+      setLookupLoading(false);
+    }
+  };
 
   const handleQuickAddLocation = async () => {
     setNewLocationError('');
@@ -262,6 +408,84 @@ export default function BookModal({
     }
   };
 
+  const handleCoverPhotoSelected = (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+
+    if (!file.type.startsWith('image/')) {
+      setPhotoError('Lütfen geçerli bir görsel dosyası seçin.');
+      return;
+    }
+    if (file.size > 10 * 1024 * 1024) {
+      setPhotoError('Fotoğraf en fazla 10 MB olabilir.');
+      return;
+    }
+
+    setPhotoError('');
+    setRemoveCoverPhoto(false);
+    setCoverPhotoFile(file);
+  };
+
+  const handleSuggestCategory = async () => {
+    if (!title.trim() || !author.trim()) {
+      setCategorySuggestionMessage('Öneri için önce kitap adını ve yazarı girin.');
+      return;
+    }
+
+    setSuggestingCategory(true);
+    setCategorySuggestionMessage('');
+    try {
+      const suggestion = await suggestBookCategory(
+        title.trim(),
+        author.trim(),
+        categories.map((item) => item.name)
+      );
+      const savedCategory = await onCreateCategory(suggestion);
+      if (!savedCategory) throw new Error('Önerilen kategori listeye eklenemedi.');
+      setCategory(savedCategory);
+      setCategorySuggestionMessage(`Gemini önerisi listeye eklendi: ${savedCategory}.`);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      setCategorySuggestionMessage(
+        message.includes('GEMINI_API_KEY')
+          ? 'AI kategori önerisi için GEMINI_API_KEY değerini Vercel sunucu ortamında tanımlayın.'
+          : `AI kategori önerisi alınamadı: ${message}`
+      );
+    } finally {
+      setSuggestingCategory(false);
+    }
+  };
+
+  const handleAddCategory = async () => {
+    const trimmed = newCategoryDraft.trim().replace(/\s+/g, ' ');
+    if (!trimmed) {
+      setCategorySuggestionMessage('Eklemek için kategori adı girin.');
+      return;
+    }
+    if (trimmed.length > BOOK_CONSTRAINTS.CATEGORY_MAX) {
+      setCategorySuggestionMessage(
+        `Kategori adı en fazla ${BOOK_CONSTRAINTS.CATEGORY_MAX} karakter olabilir.`
+      );
+      return;
+    }
+
+    setCreatingCategory(true);
+    setCategorySuggestionMessage('');
+    try {
+      const savedCategory = await onCreateCategory(trimmed);
+      if (!savedCategory) throw new Error('Kategori listeye eklenemedi.');
+      setCategory(savedCategory);
+      setNewCategoryDraft('');
+      setCategorySuggestionMessage(`Kategori listeye eklendi: ${savedCategory}.`);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      setCategorySuggestionMessage(`Kategori eklenemedi: ${message}`);
+    } finally {
+      setCreatingCategory(false);
+    }
+  };
+
   if (!isOpen) return null;
 
   const selectableLocations =
@@ -271,7 +495,16 @@ export default function BookModal({
 
   const submitForm = async (keepOpen: boolean) => {
     setValidationError('');
-    const candidate: BookFormData = { title, author, location, status, notes };
+    const candidate: BookFormData = {
+      title,
+      author,
+      location,
+      language,
+      category,
+      notes,
+      coverPhotoFile,
+      removeCoverPhoto,
+    };
     const err = validateBookFormData(candidate);
     if (err) {
       setValidationError(err);
@@ -287,7 +520,12 @@ export default function BookModal({
         // Seri ekleme: seçili koli/raf sabit kalır, yeni kitap için alanlar sıfırlanır
         setTitle('');
         setAuthor('');
+        setCategory('');
+        setCategorySuggestionMessage('');
         setNotes('');
+        setCoverPhotoFile(null);
+        setRemoveCoverPhoto(false);
+        setPhotoError('');
         setLookupQuery('');
         setLookupResults([]);
         setLookupFeedback(null);
@@ -296,8 +534,8 @@ export default function BookModal({
           titleInputRef.current?.focus();
         }, 40);
       }
-    } catch {
-      setValidationError('Kayıt sırasında bir hata oluştu. Lütfen tekrar deneyin.');
+    } catch (error) {
+      setValidationError(getSaveErrorMessage(error));
     } finally {
       setSaving(false);
     }
@@ -356,7 +594,7 @@ export default function BookModal({
                 htmlFor="book-lookup-input"
                 className="block text-xs font-medium text-[#57534E]"
               >
-                Barkod okut veya internetten ara — bilgiler otomatik dolsun
+                Barkod okut, ön kapağı tara veya internetten ara — bilgiler otomatik dolsun
               </label>
 
               <div className="flex flex-col sm:flex-row gap-2">
@@ -379,6 +617,15 @@ export default function BookModal({
                 </div>
 
                 <div className="flex items-center gap-2 shrink-0">
+                  <input
+                    ref={coverScanInputRef}
+                    type="file"
+                    accept="image/*"
+                    capture="environment"
+                    onChange={handleCoverScanSelected}
+                    className="hidden"
+                    aria-label="Kitabın ön kapağını taramak için fotoğraf çek"
+                  />
                   <button
                     type="button"
                     disabled={lookupLoading || !lookupQuery.trim()}
@@ -402,6 +649,19 @@ export default function BookModal({
                     <ScanBarcode className="w-4 h-4 shrink-0" />
                     <span>Barkod Tara</span>
                   </button>
+                  <button
+                    type="button"
+                    disabled={lookupLoading}
+                    onClick={() => coverScanInputRef.current?.click()}
+                    className="px-3.5 py-2 rounded-lg border border-[#D6CEBE] bg-white hover:bg-[#F3EEE6] text-[#1C1917] text-xs font-medium inline-flex items-center justify-center gap-1.5 disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    {lookupLoading ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Camera className="w-3.5 h-3.5" />
+                    )}
+                    <span>Kapağı Tara</span>
+                  </button>
                 </div>
               </div>
 
@@ -419,6 +679,9 @@ export default function BookModal({
                   {lookupFeedback.text}
                 </p>
               )}
+              <p className="text-[11px] leading-relaxed text-[#78716C]">
+                Kapak taraması fotoğrafı Gemini ile analiz eder; fotoğraf kitap kaydına eklenmez.
+              </p>
 
               {lookupResults.length > 0 && (
                 <div className="divide-y divide-[#EFE9DF] border-t border-[#E6DFD3] pt-1 max-h-56 overflow-y-auto">
@@ -499,7 +762,11 @@ export default function BookModal({
                   required
                   maxLength={BOOK_CONSTRAINTS.TITLE_MAX}
                   value={title}
-                  onChange={(e) => setTitle(e.target.value)}
+                  onChange={(e) => {
+                    setTitle(e.target.value);
+                    setCategory('');
+                    setCategorySuggestionMessage('');
+                  }}
                   placeholder="Örn: Suç ve Ceza"
                   className="w-full px-3.5 py-2.5 rounded-lg border border-[#D6CEBE] bg-[#FAF7F2]/50 text-[#1C1917] placeholder:text-[#A8A29E] text-sm focus:outline-none focus:bg-white focus:border-[#9A3412] focus:ring-2 focus:ring-[#9A3412]/15 transition-colors"
                 />
@@ -518,10 +785,138 @@ export default function BookModal({
                   required
                   maxLength={BOOK_CONSTRAINTS.AUTHOR_MAX}
                   value={author}
-                  onChange={(e) => setAuthor(e.target.value)}
+                  onChange={(e) => {
+                    setAuthor(e.target.value);
+                    setCategory('');
+                    setCategorySuggestionMessage('');
+                  }}
                   placeholder="Örn: Fyodor Dostoyevski"
                   className="w-full px-3.5 py-2.5 rounded-lg border border-[#D6CEBE] bg-[#FAF7F2]/50 text-[#1C1917] placeholder:text-[#A8A29E] text-sm focus:outline-none focus:bg-white focus:border-[#9A3412] focus:ring-2 focus:ring-[#9A3412]/15 transition-colors"
                 />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="book-language-select"
+                  className="mb-1.5 block text-sm font-medium text-[#1C1917]"
+                >
+                  Kitap Dili
+                </label>
+                <select
+                  id="book-language-select"
+                  required
+                  value={language}
+                  onChange={(event) => setLanguage(event.target.value)}
+                  className="w-full rounded-lg border border-[#D6CEBE] bg-[#FAF7F2]/50 px-3.5 py-2.5 text-sm text-[#1C1917] focus:border-[#9A3412] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#9A3412]/15"
+                >
+                  <option value="" disabled>
+                    Diller sekmesinden dil ekleyip buradan seçin...
+                  </option>
+                  {existingLanguages.map((item) => (
+                    <option key={item} value={item}>
+                      {item}
+                    </option>
+                  ))}
+                  {language && !existingLanguages.includes(language) && (
+                    <option value={language}>{language}</option>
+                  )}
+                </select>
+                {existingLanguages.length === 0 && (
+                  <p className="mt-1.5 text-xs text-[#9A3412]">
+                    Önce Admin Paneli içindeki Diller sekmesinden dil ekleyin.
+                  </p>
+                )}
+              </div>
+
+              <div>
+                <div className="mb-1.5 flex items-center justify-between gap-2">
+                  <label
+                    htmlFor="book-category-select"
+                    className="block text-sm font-medium text-[#1C1917]"
+                  >
+                    Kitap Kategorisi
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => void handleSuggestCategory()}
+                    disabled={suggestingCategory || !title.trim() || !author.trim()}
+                    className="inline-flex items-center gap-1 text-xs font-medium text-[#9A3412] hover:text-[#7C2D12] disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                  >
+                    {suggestingCategory ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Sparkles className="h-3.5 w-3.5" />
+                    )}
+                    <span>{suggestingCategory ? 'Öneriliyor...' : 'AI ile öner'}</span>
+                  </button>
+                </div>
+                <select
+                  id="book-category-select"
+                  required
+                  value={category}
+                  onChange={(event) => {
+                    setCategory(event.target.value);
+                    setCategorySuggestionMessage('');
+                  }}
+                  className="w-full rounded-lg border border-[#D6CEBE] bg-[#FAF7F2]/50 px-3.5 py-2.5 text-sm text-[#1C1917] focus:border-[#9A3412] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#9A3412]/15"
+                >
+                  <option value="" disabled>Kategori seçin veya AI'dan öneri alın...</option>
+                  {BOOK_CATEGORIES.map((item) => (
+                    <option key={item} value={item}>{item}</option>
+                  ))}
+                  {categories
+                    .filter((item) => !BOOK_CATEGORIES.some((preset) => preset === item.name))
+                    .map((item) => (
+                      <option key={item.id} value={item.name}>{item.name}</option>
+                    ))}
+                  {category &&
+                    !BOOK_CATEGORIES.some((item) => item === category) &&
+                    !categories.some((item) => item.name === category) && (
+                      <option value={category}>{category}</option>
+                    )}
+                </select>
+                <div className="mt-2 flex gap-2">
+                  <input
+                    type="text"
+                    maxLength={BOOK_CONSTRAINTS.CATEGORY_MAX}
+                    value={newCategoryDraft}
+                    onChange={(event) => setNewCategoryDraft(event.target.value)}
+                    onKeyDown={(event) => {
+                      if (event.key === 'Enter') {
+                        event.preventDefault();
+                        void handleAddCategory();
+                      }
+                    }}
+                    aria-label="Yeni kitap kategorisi"
+                    placeholder="Listede yoksa yeni kategori yazın"
+                    className="min-w-0 flex-1 rounded-lg border border-[#D6CEBE] bg-white px-3 py-2 text-sm text-[#1C1917] placeholder:text-[#A8A29E] focus:border-[#9A3412] focus:outline-none focus:ring-2 focus:ring-[#9A3412]/15"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void handleAddCategory()}
+                    disabled={creatingCategory || !newCategoryDraft.trim()}
+                    className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-[#D6CEBE] bg-white px-3 py-2 text-xs font-medium text-[#1C1917] hover:bg-[#F3EEE6] disabled:opacity-50 cursor-pointer"
+                  >
+                    {creatingCategory ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Plus className="h-3.5 w-3.5" />
+                    )}
+                    Listeye ekle
+                  </button>
+                </div>
+                {categorySuggestionMessage && (
+                  <p
+                    className={`mt-1.5 text-xs ${
+                      categorySuggestionMessage.startsWith('AI kategori önerisi alınamadı')
+                        ? 'text-[#991B1B]'
+                        : 'text-[#57534E]'
+                    }`}
+                    role="status"
+                  >
+                    {categorySuggestionMessage}
+                  </p>
+                )}
               </div>
 
               {/* Location Listbox + Quick New Koli/Raf Creator */}
@@ -604,31 +999,6 @@ export default function BookModal({
               </div>
 
               <div>
-                <span className="block text-sm font-medium text-[#1C1917] mb-1.5">
-                  Okuma Durumu
-                </span>
-                <div className="grid grid-cols-3 gap-1.5 p-1 bg-[#F3EEE6] rounded-lg">
-                  {STATUS_OPTIONS.map((item) => {
-                    const active = status === item.value;
-                    return (
-                      <button
-                        key={item.value}
-                        type="button"
-                        onClick={() => setStatus(item.value)}
-                        className={`py-2 px-3 rounded-md text-sm font-medium transition-colors cursor-pointer whitespace-nowrap ${
-                          active
-                            ? 'bg-white text-[#1C1917] shadow-xs'
-                            : 'text-[#57534E] hover:text-[#1C1917]'
-                        }`}
-                      >
-                        {item.label}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              <div>
                 <div className="flex items-center justify-between mb-1.5">
                   <label
                     htmlFor="book-notes-input"
@@ -649,6 +1019,79 @@ export default function BookModal({
                   placeholder="Örn: İş Bankası Yayınları, 140. sayfadayım..."
                   className="w-full px-3.5 py-2.5 rounded-lg border border-[#D6CEBE] bg-[#FAF7F2]/50 text-[#1C1917] placeholder:text-[#A8A29E] text-sm focus:outline-none focus:bg-white focus:border-[#9A3412] focus:ring-2 focus:ring-[#9A3412]/15 resize-none transition-colors"
                 />
+              </div>
+
+              <div>
+                <span className="mb-1.5 block text-sm font-medium text-[#1C1917]">
+                  Kitap Fotoğrafı (İsteğe bağlı)
+                </span>
+                <input
+                  ref={cameraInputRef}
+                  type="file"
+                  accept="image/*"
+                  capture="environment"
+                  onChange={handleCoverPhotoSelected}
+                  className="hidden"
+                  aria-label="Kamerayla kitap fotoğrafı çek"
+                />
+                <input
+                  ref={galleryInputRef}
+                  type="file"
+                  accept="image/*"
+                  onChange={handleCoverPhotoSelected}
+                  className="hidden"
+                  aria-label="Galeriden kitap fotoğrafı seç"
+                />
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={() => cameraInputRef.current?.click()}
+                    className="inline-flex items-center gap-2 rounded-lg border border-[#D6CEBE] bg-white px-3.5 py-2 text-xs font-medium text-[#1C1917] hover:bg-[#F3EEE6] disabled:opacity-50 cursor-pointer"
+                  >
+                    <Camera className="h-4 w-4" />
+                    Fotoğraf çek
+                  </button>
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={() => galleryInputRef.current?.click()}
+                    className="inline-flex items-center gap-2 rounded-lg border border-[#D6CEBE] bg-white px-3.5 py-2 text-xs font-medium text-[#1C1917] hover:bg-[#F3EEE6] disabled:opacity-50 cursor-pointer"
+                  >
+                    <ImagePlus className="h-4 w-4" />
+                    Galeriden seç
+                  </button>
+                  {coverPhotoPreviewUrl && (
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={() => {
+                        setCoverPhotoFile(null);
+                        setRemoveCoverPhoto(true);
+                        setPhotoError('');
+                      }}
+                      className="inline-flex items-center gap-2 rounded-lg px-3 py-2 text-xs font-medium text-[#991B1B] hover:bg-[#FEF2F2] disabled:opacity-50 cursor-pointer"
+                    >
+                      <Trash2 className="h-4 w-4" />
+                      Fotoğrafı kaldır
+                    </button>
+                  )}
+                </div>
+                {coverPhotoPreviewUrl && (
+                  <img
+                    src={coverPhotoPreviewUrl}
+                    alt="Kitap kapak fotoğrafı önizlemesi"
+                    className="mt-3 h-32 w-24 rounded-lg border border-[#E6DFD3] object-cover"
+                  />
+                )}
+                <p className="mt-1.5 text-xs text-[#78716C]">
+                  Fotoğraf kaydedilmeden önce küçültülür; en fazla 10 MB seçebilirsiniz.
+                </p>
+                {photoError && (
+                  <p role="alert" className="mt-1.5 text-xs text-[#991B1B]">
+                    {photoError}
+                  </p>
+                )}
               </div>
 
               <div className="pt-3 border-t border-[#EFE9DF] flex flex-wrap items-center justify-end gap-2">
@@ -686,13 +1129,23 @@ export default function BookModal({
         </div>
       </div>
 
-      <BarcodeScanner
-        isOpen={isScannerOpen}
-        title="Kitap Barkodu Tara"
-        subtitle="Kitabın arkasındaki ISBN barkodunu kameraya gösterin; bilgiler otomatik dolsun."
-        onDetected={(code) => void handleBarcodeDetected(code)}
-        onClose={() => setIsScannerOpen(false)}
-      />
+      {isScannerOpen && (
+        <Suspense
+          fallback={
+            <div className="fixed inset-0 z-50 grid place-items-center bg-black/50 text-white" role="status">
+              Kamera yükleniyor...
+            </div>
+          }
+        >
+          <BarcodeScanner
+            isOpen
+            title="Kitap Barkodu Tara"
+            subtitle="Kitabın arkasındaki ISBN barkodunu kameraya gösterin; bilgiler otomatik dolsun."
+            onDetected={(code) => void handleBarcodeDetected(code)}
+            onClose={() => setIsScannerOpen(false)}
+          />
+        </Suspense>
+      )}
     </>
   );
 }
