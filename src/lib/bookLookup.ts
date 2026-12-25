@@ -7,7 +7,7 @@ export interface BookLookupResult {
   pageCount?: number;
   isbn?: string;
   thumbnail?: string;
-  source: 'Google Books' | 'Open Library';
+  source: 'Google Books' | 'Open Library' | 'Gemini + Google Search';
 }
 
 /**
@@ -63,7 +63,7 @@ interface GoogleBooksVolume {
   };
 }
 
-function mapGoogleVolume(vol: GoogleBooksVolume, fallbackIsbn?: string): BookLookupResult | null {
+function mapGoogleVolume(vol: GoogleBooksVolume): BookLookupResult | null {
   const info = vol.volumeInfo;
   if (!info?.title) return null;
 
@@ -81,13 +81,13 @@ function mapGoogleVolume(vol: GoogleBooksVolume, fallbackIsbn?: string): BookLoo
     publisher: info.publisher?.trim(),
     publishedYear: extractYear(info.publishedDate),
     pageCount: typeof info.pageCount === 'number' ? info.pageCount : undefined,
-    isbn: isbn13 || isbn10 || fallbackIsbn,
+    isbn: isbn13 || isbn10,
     thumbnail: toHttpsUrl(info.imageLinks?.thumbnail || info.imageLinks?.smallThumbnail),
     source: 'Google Books',
   };
 }
 
-async function fetchGoogleBooks(query: string, maxResults = 6, fallbackIsbn?: string): Promise<BookLookupResult[]> {
+async function fetchGoogleBooks(query: string, maxResults = 6): Promise<BookLookupResult[]> {
   const url = `https://www.googleapis.com/books/v1/volumes?q=${encodeURIComponent(query)}&maxResults=${maxResults}`;
   const res = await fetch(url);
   if (!res.ok) {
@@ -97,7 +97,7 @@ async function fetchGoogleBooks(query: string, maxResults = 6, fallbackIsbn?: st
   if (!Array.isArray(data.items)) return [];
 
   return data.items
-    .map((vol) => mapGoogleVolume(vol, fallbackIsbn))
+    .map((vol) => mapGoogleVolume(vol))
     .filter((item): item is BookLookupResult => item !== null);
 }
 
@@ -184,9 +184,10 @@ export async function lookupBookByIsbn(rawIsbn: string): Promise<BookLookupResul
   if (!isbn) return null;
 
   try {
-    const gbResults = await fetchGoogleBooks(`isbn:${isbn}`, 3, isbn);
-    if (gbResults.length > 0) {
-      return gbResults[0];
+    const gbResults = await fetchGoogleBooks(`isbn:${isbn}`, 3);
+    const exactMatch = gbResults.find((result) => normalizeIsbn(result.isbn || '') === isbn);
+    if (exactMatch) {
+      return exactMatch;
     }
   } catch {
     // Fall through to Open Library
@@ -201,9 +202,10 @@ export async function lookupBookByIsbn(rawIsbn: string): Promise<BookLookupResul
 
   // Last resort: search ISBN as general keyword on Google Books (catches some Turkish editions)
   try {
-    const fallbackResults = await fetchGoogleBooks(isbn, 3, isbn);
-    if (fallbackResults.length > 0) {
-      return fallbackResults[0];
+    const fallbackResults = await fetchGoogleBooks(isbn, 3);
+    const exactMatch = fallbackResults.find((result) => normalizeIsbn(result.isbn || '') === isbn);
+    if (exactMatch) {
+      return exactMatch;
     }
   } catch {
     // Ignore

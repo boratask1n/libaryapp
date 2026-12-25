@@ -2,7 +2,7 @@
   "entities": {
     "Book": {
       "title": "Book",
-      "description": "A personal home library book record including its physical box or shelf location and reading status.",
+      "description": "A shared library book record maintained by the administrator, including its physical location.",
       "type": "object",
       "properties": {
         "title": {
@@ -23,10 +23,17 @@
           "minLength": 1,
           "maxLength": 100
         },
-        "status": {
+        "language": {
           "type": "string",
-          "description": "Reading status of the book.",
-          "enum": ["okunacak", "okunuyor", "okundu"]
+          "description": "Language selected from the shared administrator-managed language list.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "category": {
+          "type": "string",
+          "description": "Book category selected from the list or suggested by AI; optional for legacy records.",
+          "minLength": 1,
+          "maxLength": 80
         },
         "notes": {
           "type": "string",
@@ -34,9 +41,13 @@
           "minLength": 0,
           "maxLength": 500
         },
+        "hasCoverPhoto": {
+          "type": "boolean",
+          "description": "Whether a compressed cover image is stored in the separate Firestore bookCovers collection."
+        },
         "userId": {
           "type": "string",
-          "description": "Firebase Auth UID of the owning user.",
+          "description": "Firebase Auth UID of the administrator who created the catalog record.",
           "minLength": 1,
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
@@ -56,7 +67,7 @@
         "title",
         "author",
         "location",
-        "status",
+        "language",
         "notes",
         "userId",
         "createdAt",
@@ -65,7 +76,7 @@
     },
     "Location": {
       "title": "Location",
-      "description": "A named physical storage location (box or shelf) created by the user in their home library.",
+      "description": "A shared named physical storage location (box or shelf) maintained by the administrator.",
       "type": "object",
       "properties": {
         "name": {
@@ -76,7 +87,7 @@
         },
         "userId": {
           "type": "string",
-          "description": "Firebase Auth UID of the owning user.",
+          "description": "Firebase Auth UID of the administrator who created the location.",
           "minLength": 1,
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
@@ -92,6 +103,76 @@
         "userId",
         "createdAt"
       ]
+    },
+    "Language": {
+      "title": "Language",
+      "description": "A shared language option maintained by the administrator.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Display name of the language.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "userId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the administrator who created the language.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the language was created."
+        }
+      },
+      "required": ["name", "userId", "createdAt"]
+    },
+    "Category": {
+      "title": "Category",
+      "description": "A shared book category option maintained by the administrator.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Display name of the book category.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "userId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the administrator who created the category.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the category was created."
+        }
+      },
+      "required": ["name", "userId", "createdAt"]
+    },
+    "ReadingProgress": {
+      "title": "ReadingProgress",
+      "description": "A user's private reading status for one book in the shared catalog.",
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string",
+          "description": "The user's personal reading status.",
+          "enum": ["okunacak", "okunuyor", "okundu"]
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the personal reading status was last changed."
+        }
+      },
+      "required": ["status", "updatedAt"]
     }
   },
   "firestore": {
@@ -99,13 +180,31 @@
       "schema": {
         "$ref": "#/entities/Book"
       },
-      "description": "Private collection of books owned by authenticated users, strictly isolated by userId."
+      "description": "Shared catalog readable by signed-in users and writable only by the verified administrator."
     },
     "/locations/{locationId}": {
       "schema": {
         "$ref": "#/entities/Location"
       },
-      "description": "Private collection of boxes and shelves defined by authenticated users, strictly isolated by userId."
+      "description": "Shared storage locations readable by signed-in users and writable only by the verified administrator."
+    },
+    "/languages/{languageId}": {
+      "schema": {
+        "$ref": "#/entities/Language"
+      },
+      "description": "Shared language options readable by signed-in users and writable only by the verified administrator."
+    },
+    "/categories/{categoryId}": {
+      "schema": {
+        "$ref": "#/entities/Category"
+      },
+      "description": "Shared book categories readable by signed-in users and appendable only by the verified administrator."
+    },
+    "/profiles/{userId}/reading/{bookId}": {
+      "schema": {
+        "$ref": "#/entities/ReadingProgress"
+      },
+      "description": "Private reading progress owned by the profile identified by userId."
     }
   }
 }
